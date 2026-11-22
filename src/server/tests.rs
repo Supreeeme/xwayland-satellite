@@ -19,6 +19,7 @@ use wayland_client::{
         wl_keyboard::WlKeyboard,
         wl_output::{self, WlOutput},
         wl_pointer::WlPointer,
+        wl_region::WlRegion,
         wl_registry::WlRegistry,
         wl_seat::{self, WlSeat},
         wl_shm::{Format, WlShm},
@@ -149,12 +150,20 @@ impl Compositor {
 
         (buffer, surface)
     }
+
+    fn create_region(&self) -> TestObject<WlRegion> {
+        TestObject::<WlRegion>::from_request(
+            &self.compositor.obj,
+            Req::<WlCompositor>::CreateRegion {},
+        )
+    }
 }
 
 #[derive(Debug, Default)]
 struct WindowData {
     mapped: bool,
     fullscreen: bool,
+    maximized: bool,
     dims: WindowDims,
 }
 #[derive(Default)]
@@ -212,6 +221,11 @@ impl super::XConnection for FakeXConnection {
     #[track_caller]
     fn set_fullscreen(&mut self, window: xcb::x::Window, fullscreen: bool) {
         self.window_mut(window).fullscreen = fullscreen;
+    }
+
+    #[track_caller]
+    fn set_maximized(&mut self, window: xcb::x::Window, maximized: bool) {
+        self.window_mut(window).maximized = maximized;
     }
 
     #[track_caller]
@@ -384,7 +398,7 @@ impl EarlyTestFixture {
         });
 
         let (fake_client, xwls_server) = UnixStream::pair().unwrap();
-        let satellite = ServerState::new(display.handle(), Some(client_s), xwls_server);
+        let satellite = ServerState::new(display.handle(), Some(client_s), xwls_server, false);
         let testwl = thread.join().unwrap();
 
         let xwls_connection = Connection::from_socket(fake_client).unwrap();
@@ -717,6 +731,7 @@ impl TestFixture<FakeXConnection> {
                 height: 50,
             },
             fullscreen: false,
+            maximized: false,
         };
 
         self.new_window(window, false, data);
@@ -751,7 +766,7 @@ impl TestFixture<FakeXConnection> {
             assert!(surface_data.buffer.is_some());
         }
 
-        let scale = self.satellite.current_scale;
+        let scale = self.satellite.global_scale;
         let expected_width = (100.0 * scale) as u16;
         let expected_height = (100.0 * scale) as u16;
 
@@ -792,6 +807,7 @@ impl TestFixture<FakeXConnection> {
             mapped: true,
             dims,
             fullscreen: false,
+            maximized: false,
         };
         self.new_window(window, true, data);
         self.map_window(comp, window, &surface.obj, &buffer);
@@ -890,6 +906,7 @@ impl TestFixture<FakeXConnection> {
                 height: 50,
             },
             fullscreen: false,
+            maximized: false,
         };
         self.new_window(win_popup, override_redirect, data);
         if !override_redirect {
@@ -961,6 +978,7 @@ impl TestFixture<FakeXConnection> {
     }
 
     fn reconfigure_window(&mut self, window: Window, dims: WindowDims, override_redirect: bool) {
+        self.satellite.connection.window_mut(window).dims = dims;
         self.satellite
             .reconfigure_window(x::ConfigureNotifyEvent::new(
                 window,
@@ -1391,6 +1409,7 @@ fn window_group_properties() {
             ..Default::default()
         },
         fullscreen: false,
+        maximized: false,
     };
 
     let (_, surface) = comp.create_surface();
@@ -1430,6 +1449,7 @@ fn splash_window_fixed_size() {
         mapped: false,
         dims,
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(splash, false, data);
     f.satellite
@@ -1645,6 +1665,70 @@ fn selection_x11_then_wayland<T: SelectionTest>() {
 }
 
 #[test]
+fn test_foreign_selection_receive_oversized_clamp() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
+    let win = Window::new(1);
+    let (_surface, _id) = f.create_toplevel(&comp, win);
+
+    let mimes = vec![testwl::PasteData {
+        mime_type: "text/large".to_string(),
+        data: vec![0x42; 17 * 1024 * 1024],
+    }];
+    Clipboard::create_offer(&mut f.testwl, mimes);
+    f.run();
+
+    let selection = f
+        .satellite
+        .new_selection::<super::selection::Clipboard>()
+        .expect("No new selection");
+
+    let received = std::thread::scope(|s| {
+        s.spawn(|| {
+            let pollfd = unsafe { BorrowedFd::borrow_raw(f.testwl.poll_fd().as_raw_fd()) };
+            let mut pollfd = [PollFd::from_borrowed_fd(pollfd, PollFlags::IN)];
+            let timeout = timespec_from_millis(100);
+            while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
+                f.testwl.dispatch();
+            }
+        });
+        selection.receive("text/large".to_string(), &f.satellite)
+    });
+
+    assert!(received.is_empty(), "Oversized transfer must be clamped to empty payload");
+}
+
+#[test]
+fn test_foreign_selection_receive_timeout() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
+    let win = Window::new(1);
+    let (_surface, _id) = f.create_toplevel(&comp, win);
+
+    let mimes = vec![testwl::PasteData {
+        mime_type: "text/slow".to_string(),
+        data: b"never sent".to_vec(),
+    }];
+    Clipboard::create_offer(&mut f.testwl, mimes);
+    f.run();
+
+    let selection = f
+        .satellite
+        .new_selection::<super::selection::Clipboard>()
+        .expect("No new selection");
+
+    let start = std::time::Instant::now();
+    let received = selection.receive("text/slow".to_string(), &f.satellite);
+    let elapsed = start.elapsed();
+
+    assert!(received.is_empty(), "Timed out transfer must return empty payload");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1900),
+        "Must wait ~2s before timing out, took {elapsed:?}"
+    );
+}
+
+#[test]
 fn raise_window_on_pointer_event() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
@@ -1752,6 +1836,7 @@ fn popup_no_focus_without_input_hint() {
 
     let (win_toplevel, _) = f.setup_popup_focus_case(&comp, false, false, false);
     assert_eq!(f.connection().focused_window, Some(win_toplevel));
+    assert_eq!(f.connection().send_take_focus_window, None);
 }
 
 #[track_caller]
@@ -2169,6 +2254,7 @@ fn reconfigure_popup_after_map() {
         mapped: true,
         dims: old_dims,
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(popup, true, popup_data);
     f.satellite.map_window(popup);
@@ -2397,6 +2483,7 @@ fn fullscreen_heuristic() {
                 height: 1000,
             },
             fullscreen: false,
+            maximized: false,
         };
         f.new_window(window, override_redirect, data);
         f.map_window(&comp, window, &surface.obj, &buffer);
@@ -2635,6 +2722,7 @@ fn toplevel_size_limits_scaled() {
             ..Default::default()
         },
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(window, false, data);
     f.satellite.set_size_hints(
@@ -2693,8 +2781,21 @@ fn toplevel_size_limits_scaled() {
 
     let data = f.testwl.get_surface_data(id).unwrap();
     let toplevel = data.toplevel();
-    assert_eq!(toplevel.min_size, Some(testwl::Vec2 { x: 20, y: 45 }));
-    assert_eq!(toplevel.max_size, Some(testwl::Vec2 { x: 100, y: 125 }));
+    let bar_h = super::decoration::DecorationsDataSatellite::calculate_titlebar_height();
+    assert_eq!(
+        toplevel.min_size,
+        Some(testwl::Vec2 {
+            x: 20,
+            y: 20 + bar_h
+        })
+    );
+    assert_eq!(
+        toplevel.max_size,
+        Some(testwl::Vec2 {
+            x: 100,
+            y: 100 + bar_h
+        })
+    );
 
     // Try unsetting size hints one after another
     f.satellite.set_size_hints(
@@ -2710,7 +2811,14 @@ fn toplevel_size_limits_scaled() {
     f.run();
     let data = f.testwl.get_surface_data(id).unwrap();
     let toplevel = data.toplevel();
-    assert_eq!(toplevel.min_size, Some(testwl::Vec2 { x: 20, y: 45 }));
+    let bar_h = super::decoration::DecorationsDataSatellite::calculate_titlebar_height();
+    assert_eq!(
+        toplevel.min_size,
+        Some(testwl::Vec2 {
+            x: 20,
+            y: 20 + bar_h
+        })
+    );
     assert_eq!(toplevel.max_size, None);
 
     f.satellite.set_size_hints(
@@ -2781,6 +2889,7 @@ fn transient_for_toplevel() {
                 ..Default::default()
             },
             fullscreen: false,
+            maximized: false,
         },
     );
 
@@ -2957,6 +3066,7 @@ fn quick_destroy_window_with_serial() {
             height: 50,
         },
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(window, false, data);
     f.satellite.map_window(window);
@@ -3067,8 +3177,35 @@ fn disconnected_output_rescaling() {
     fractional.preferred_scale(180); // 1.5 scale
     f.testwl.move_surface_to_output(id, &output_ext);
     f.run();
-    // Multiple monitors with different scaling will select the lowest scale across monitors
+    // Mixed-DPI setups pick the lowest scale across monitors
     assert_eq!(f.satellite.inner.new_scale, Some(1.5));
+
+    // testwl does not auto-leave output on surface move
+    {
+        let surface_entity = f
+            .satellite
+            .world
+            .query::<&super::event::OnOutput>()
+            .iter()
+            .next()
+            .unwrap()
+            .0;
+        let output_main_entity = f
+            .satellite
+            .world
+            .query::<&super::event::OutputDimensions>()
+            .iter()
+            .find(|(_, dims)| dims.x == 0)
+            .unwrap()
+            .0;
+        if let Ok(mut entered) = f
+            .satellite
+            .world
+            .get::<&mut super::event::EnteredOutputs>(surface_entity)
+        {
+            entered.0.retain(|&e| e != output_main_entity);
+        }
+    }
 
     f.remove_output(output_ext);
     let surface_data = f.testwl.get_surface_data(id).expect("No surface data");
@@ -3125,7 +3262,6 @@ fn client_side_decorations() {
     f.run();
 
     check_window_and_viewport_size(&f, window, id, 100, 75);
-
     let subsurface_id = f.testwl.last_created_surface_id().unwrap();
     assert_ne!(subsurface_id, id);
     let data = f.testwl.get_surface_data(subsurface_id).unwrap();
@@ -3133,7 +3269,8 @@ fn client_side_decorations() {
     let Some(SurfaceRole::Subsurface(subsurface)) = &data.role else {
         panic!("surface was not a subsurface: {:?}", data.role);
     };
-    assert_eq!(subsurface.position, testwl::Vec2 { x: 0, y: -25 });
+    let bar_h = super::decoration::DecorationsDataSatellite::calculate_titlebar_height();
+    assert_eq!(subsurface.position, testwl::Vec2 { x: 0, y: -bar_h });
     assert_eq!(subsurface.parent, id);
     let subsurface = subsurface.subsurface.clone();
 
@@ -3178,7 +3315,8 @@ fn client_side_decorations_fractional_scale() {
         .force_decoration_mode(id, zxdg_toplevel_decoration_v1::Mode::ClientSide);
     f.run();
 
-    let content_height = 100.0 - f64::from(DecorationsDataSatellite::TITLEBAR_HEIGHT);
+    let content_height = 100.0
+        - f64::from(DecorationsDataSatellite::calculate_titlebar_height());
     let scales: [(f64, u32); 2] = [(1.5, 180), (1.25, 150)];
     for (scale, preferred) in scales {
         let data = f.testwl.get_surface_data(id).unwrap();
@@ -3200,9 +3338,11 @@ fn client_side_decorations_fractional_scale() {
         );
         let data = f.testwl.get_surface_data(id).unwrap();
         let viewport = data.viewport.as_ref().unwrap();
+        let expected_viewport_width = (dims.width as f64 / scale).round() as i32;
+        let expected_viewport_height = (dims.height as f64 / scale).round() as i32;
         assert_eq!(
             (viewport.width, viewport.height),
-            (100, content_height as i32),
+            (expected_viewport_width, expected_viewport_height),
             "viewport size at scale {scale}"
         );
     }
@@ -3226,6 +3366,7 @@ fn client_side_decorations_no_global() {
             height: 50,
         },
         fullscreen: false,
+        maximized: false,
     };
 
     f.new_window(window, false, data);
@@ -3247,7 +3388,9 @@ fn client_side_decorations_no_global() {
                 toplevel = Some(*id);
             }
             SurfaceRole::Subsurface(sub) => {
-                assert_eq!(sub.position, testwl::Vec2 { x: 0, y: -25 });
+                let bar_h =
+                    super::decoration::DecorationsDataSatellite::calculate_titlebar_height();
+                assert_eq!(sub.position, testwl::Vec2 { x: 0, y: -bar_h });
                 subsurface_parent = Some(sub.parent);
             }
             other => panic!("got surface with unexpected role: {other:?}"),
@@ -3268,14 +3411,14 @@ fn resize_decorations_on_reconfigure() {
     f.run();
 
     check_window_and_viewport_size(&f, window, id, 100, 75);
-
     let subsurface_id = f.testwl.last_created_surface_id().unwrap();
     assert_ne!(subsurface_id, id);
     let data = f.testwl.get_surface_data(subsurface_id).unwrap();
     let buf_dims = f
         .testwl
         .get_buffer_dimensions(data.buffer.as_ref().expect("Missing buffer for subsurface"));
-    assert_eq!(buf_dims, testwl::Vec2 { x: 100, y: 25 });
+    let bar_h = super::decoration::DecorationsDataSatellite::calculate_titlebar_height();
+    assert_eq!(buf_dims, testwl::Vec2 { x: 100, y: bar_h });
     assert!(
         matches!(data.role, Some(SurfaceRole::Subsurface(_))),
         "surface was not a subsurface: {:?}",
@@ -3302,7 +3445,8 @@ fn resize_decorations_on_reconfigure() {
     let buf_dims = f
         .testwl
         .get_buffer_dimensions(data.buffer.as_ref().expect("Missing buffer for subsurface"));
-    assert_eq!(buf_dims, testwl::Vec2 { x: 200, y: 25 });
+    let bar_h = super::decoration::DecorationsDataSatellite::calculate_titlebar_height();
+    assert_eq!(buf_dims, testwl::Vec2 { x: 200, y: bar_h });
 }
 
 #[test]
@@ -3355,6 +3499,967 @@ fn decorations_max_height_int_max() {
     );
 }
 
-/// See Pointer::handle_event for an explanation.
+
+
 #[test]
-fn popup_pointer_motion_workaround() {}
+fn test_recalculate_x11_output_positions_multi_scale() {
+    use super::event::{
+        OutputDimensions, OutputDimensionsSource, OutputScaleFactor, TrueOutputScaleFactor,
+        X11OutputPosition, recalculate_x11_output_positions,
+    };
+    use hecs::World;
+
+    let mut world = World::new();
+
+    // m1: 2560x1600 @ 1.75
+    // m2: 1920x1080 @ 1.0 at x=1463 (2560/1.75)
+    let m1 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1600,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.75)),
+    ));
+
+    let m2 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 1463,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.0)),
+    ));
+
+    recalculate_x11_output_positions(&mut world, true, 1.75);
+
+    let pos1 = world.get::<&X11OutputPosition>(m1).unwrap();
+    assert_eq!(pos1.x, 0);
+    assert_eq!(pos1.y, 0);
+
+    // 1463 * 1.75 = 2560
+    let pos2 = world.get::<&X11OutputPosition>(m2).unwrap();
+    assert_eq!(pos2.x, 2560);
+    assert_eq!(pos2.y, 0);
+}
+
+#[test]
+fn test_recalculate_x11_output_positions_rotated() {
+    use super::event::{
+        OutputDimensions, OutputDimensionsSource, OutputScaleFactor, TrueOutputScaleFactor,
+        X11OutputPosition, recalculate_x11_output_positions,
+    };
+    use hecs::World;
+
+    let mut world = World::new();
+
+    // m1 (rotated 90): 2560x1600 @ 1.75. logical width is physical height (1600)
+    // logical width: 1600/1.75 = 914
+    // m2: 1920x1080 @ 1.0 at x=914
+    let m1 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1600,
+            rotated_90: true,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.75)),
+    ));
+
+    let m2 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 914,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            rotated_90: false,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.0)),
+    ));
+
+    recalculate_x11_output_positions(&mut world, true, 1.75);
+
+    let pos1 = world.get::<&X11OutputPosition>(m1).unwrap();
+    assert_eq!(pos1.x, 0);
+    assert_eq!(pos1.y, 0);
+
+    // 914 * 1.75 = 1600
+    let pos2 = world.get::<&X11OutputPosition>(m2).unwrap();
+    assert_eq!(pos2.x, 1600);
+    assert_eq!(pos2.y, 0);
+}
+
+#[test]
+fn test_recalculate_x11_output_positions_2d_l_shape() {
+    use super::event::{
+        OutputDimensions, OutputDimensionsSource, OutputScaleFactor, TrueOutputScaleFactor,
+        X11OutputPosition, recalculate_x11_output_positions,
+    };
+    use hecs::World;
+
+    let mut world = World::new();
+
+    // m1 (scale 2.0): starts at (0, 0), logical size 960x540
+    let m1 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(2.0)),
+    ));
+
+    // m2 (scale 1.5): starts at (960, 0) (to the right of m1)
+    let m2 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 960,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.5)),
+    ));
+
+    // m3 (scale 1.0): starts at (0, 540) (below m1)
+    let m3 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 0,
+            y: 540,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.0)),
+    ));
+
+    recalculate_x11_output_positions(&mut world, true, 2.0);
+
+    let pos1 = world.get::<&X11OutputPosition>(m1).unwrap();
+    assert_eq!(pos1.x, 0);
+    assert_eq!(pos1.y, 0);
+
+    // 960 * 2.0 = 1920
+    let pos2 = world.get::<&X11OutputPosition>(m2).unwrap();
+    assert_eq!(pos2.x, 1920);
+    assert_eq!(pos2.y, 0);
+
+    // 540 * 2.0 = 1080
+    let pos3 = world.get::<&X11OutputPosition>(m3).unwrap();
+    assert_eq!(pos3.x, 0);
+    assert_eq!(pos3.y, 1080);
+}
+
+#[test]
+fn test_recalculate_x11_output_positions_negative_coordinates() {
+    use super::event::{
+        OutputDimensions, OutputDimensionsSource, OutputScaleFactor, TrueOutputScaleFactor,
+        X11OutputPosition, recalculate_x11_output_positions,
+    };
+    use hecs::World;
+
+    let mut world = World::new();
+
+    // Primary display m1 at (0, 0), 1920x1080 @ 1.0
+    let m1 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.0)),
+    ));
+
+    // Secondary display m2 to the left at (-1920, 0), 1920x1080 @ 1.0
+    let m2 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.0)),
+    ));
+
+    recalculate_x11_output_positions(&mut world, true, 1.0);
+
+    let pos1 = world.get::<&X11OutputPosition>(m1).unwrap();
+    assert_eq!(pos1.x, 1920);
+    assert_eq!(pos1.y, 0);
+
+    let pos2 = world.get::<&X11OutputPosition>(m2).unwrap();
+    assert_eq!(pos2.x, 0);
+    assert_eq!(pos2.y, 0);
+}
+
+#[test]
+fn test_window_placement_negative_coordinates() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let (_, _out_main) = f.new_output(0, 0);
+    let (_, out_left) = f.new_output(-1920, 0);
+
+    let window = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, window);
+
+    f.testwl.configure_toplevel(id, 800, 600, vec![]);
+    f.testwl.move_surface_to_output(id, &out_left);
+    f.run();
+    f.run();
+
+    let surface_entity = *f.satellite.windows.get(&window).unwrap();
+    let left_output_entity = f
+        .satellite
+        .world
+        .query::<&super::event::OutputDimensions>()
+        .iter()
+        .find(|(_, dims)| dims.x == -1920)
+        .map(|(e, _)| e)
+        .unwrap();
+
+    let on_output = f
+        .satellite
+        .world
+        .get::<&super::event::OnOutput>(surface_entity)
+        .unwrap();
+    assert_eq!(on_output.0, left_output_entity);
+
+    let entered = f
+        .satellite
+        .world
+        .get::<&super::event::EnteredOutputs>(surface_entity)
+        .unwrap();
+    assert!(entered.0.contains(&left_output_entity));
+}
+
+#[test]
+fn test_window_offset_with_compositor_scaling() {
+    use super::event::{
+        OnOutput, OutputDimensions, OutputDimensionsSource, OutputScaleFactor,
+        TrueOutputScaleFactor, recalculate_x11_output_positions, update_window_output_offsets,
+    };
+    use crate::xstate::WindowDims;
+    use hecs::World;
+
+    let mut world = World::new();
+
+    // m1: 2560x1600 @ 1.75
+    // m2: 1920x1080 @ 1.0 at x=1463
+    let m1 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1600,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.75)),
+    ));
+
+    let m2 = world.spawn((
+        OutputDimensions {
+            source: OutputDimensionsSource::Xdg,
+            x: 1463,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        },
+        TrueOutputScaleFactor(OutputScaleFactor::Fractional(1.0)),
+    ));
+
+    recalculate_x11_output_positions(&mut world, true, 1.75);
+
+    let win_id = Window::new(123);
+    let mut win_data = super::WindowData::new(
+        false,
+        WindowDims {
+            x: 100,
+            y: 100,
+            width: 200,
+            height: 200,
+        },
+        None,
+    );
+    win_data.mapped = true;
+
+    let window_entity = world.spawn((win_id, win_data, OnOutput(m2)));
+
+    let mut conn = FakeXConnection::default();
+    conn.windows.insert(
+        win_id,
+        WindowData {
+            mapped: true,
+            fullscreen: false,
+            maximized: false,
+            dims: WindowDims {
+                x: 100,
+                y: 100,
+                width: 200,
+                height: 200,
+            },
+        },
+    );
+
+    let global_offset = super::GlobalOutputOffset {
+        x: super::GlobalOutputOffsetDimension {
+            owner: Some(m1),
+            value: 0,
+        },
+        y: super::GlobalOutputOffsetDimension {
+            owner: Some(m1),
+            value: 0,
+        },
+    };
+
+    update_window_output_offsets(m2, &global_offset, &world, &mut conn);
+
+    // Window offset matches X11 output position (2560), not logical offset (1463)
+    let win_data = world.get::<&super::WindowData>(window_entity).unwrap();
+    assert_eq!(win_data.output_offset.x, 2560);
+    assert_eq!(win_data.output_offset.y, 0);
+}
+
+#[test]
+fn test_monitor_disconnect_scaling_fallback() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let (_, output1) = f.new_output(0, 0);
+    let (_, output2) = f.new_output(1920, 0);
+
+    let window = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, window);
+
+    f.testwl.move_surface_to_output(id, &output1);
+    f.testwl.move_surface_to_output(id, &output2);
+    f.run();
+
+    let surface_entity = *f.satellite.windows.get(&window).unwrap();
+    let output2_entity = f
+        .satellite
+        .world
+        .query::<&super::event::OutputDimensions>()
+        .iter()
+        .find(|(_, dims)| dims.x == 1920)
+        .unwrap()
+        .0;
+    let output1_entity = f
+        .satellite
+        .world
+        .query::<&super::event::OutputDimensions>()
+        .iter()
+        .find(|(_, dims)| dims.x == 0)
+        .unwrap()
+        .0;
+
+    f.satellite
+        .world
+        .insert_one(surface_entity, super::event::OnOutput(output2_entity))
+        .unwrap();
+
+    f.remove_output(output2);
+
+    let on_output = f
+        .satellite
+        .world
+        .get::<&super::event::OnOutput>(surface_entity)
+        .unwrap();
+    assert_eq!(on_output.0, output1_entity);
+
+    let entered = f
+        .satellite
+        .world
+        .get::<&super::event::EnteredOutputs>(surface_entity)
+        .unwrap();
+    assert_eq!(entered.0, vec![output1_entity]);
+
+    let win_data = f
+        .satellite
+        .world
+        .get::<&super::WindowData>(surface_entity)
+        .unwrap();
+    assert_eq!(win_data.output_offset.x, 0);
+    assert_eq!(win_data.output_offset.y, 0);
+}
+
+#[test]
+fn reconfigure_popup_with_decorations() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let toplevel = Window::new(1);
+    let (_, t_id) = f.create_toplevel(&comp, toplevel);
+
+    f.testwl
+        .force_decoration_mode(t_id, zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    f.testwl
+        .configure_toplevel(t_id, 100, 100, vec![xdg_toplevel::State::Activated]);
+    f.run();
+
+    let popup = Window::new(2);
+    let (_, p_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(popup, toplevel, t_id)
+            .x(20)
+            .y(40)
+            .check_size_and_pos(false),
+    );
+    f.satellite.set_transient_for(popup, toplevel);
+
+    let surface_data = f.testwl.get_surface_data(p_id).unwrap();
+    let pos = &surface_data.popup().positioner_state;
+    let bar_h = super::decoration::DecorationsDataSatellite::calculate_titlebar_height();
+    assert_eq!(
+        pos.offset,
+        testwl::Vec2 {
+            x: 20,
+            y: 40 - bar_h
+        }
+    );
+
+    let new_popup_dims = WindowDims {
+        x: 30,
+        y: 50,
+        width: 50,
+        height: 50,
+    };
+    f.reconfigure_window(popup, new_popup_dims, true);
+    f.run();
+
+    let surface_data2 = f.testwl.get_surface_data(p_id).unwrap();
+    let pos2 = &surface_data2.popup().positioner_state;
+    let bar_h = super::decoration::DecorationsDataSatellite::calculate_titlebar_height();
+    assert_eq!(
+        pos2.offset,
+        testwl::Vec2 {
+            x: 30,
+            y: 50 - bar_h
+        }
+    );
+}
+
+#[test]
+fn test_get_surface_input_scales_rotated_compositor_scaling() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    f.satellite.compositor_scaling = true;
+
+    let (_, _) = f.new_output(0, 0);
+
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    f.testwl
+        .configure_toplevel(id, 2800, 4480, vec![xdg_toplevel::State::Fullscreen]);
+    f.run();
+
+    let window_entity = f
+        .satellite
+        .inner
+        .world
+        .query::<&Window>()
+        .iter()
+        .find(|(_, w)| **w == win)
+        .map(|(e, _)| e)
+        .unwrap();
+
+    let output_entity = f
+        .satellite
+        .inner
+        .world
+        .query::<&super::event::OutputDimensions>()
+        .iter()
+        .find(|(_, dims)| dims.x == 0 && dims.y == 0)
+        .map(|(e, _)| e)
+        .unwrap();
+
+    f.satellite
+        .inner
+        .world
+        .insert_one(window_entity, super::event::OnOutput(output_entity))
+        .unwrap();
+
+    {
+        f.satellite
+            .inner
+            .world
+            .insert_one(
+                output_entity,
+                super::event::TrueOutputScaleFactor(super::event::OutputScaleFactor::Fractional(
+                    1.75,
+                )),
+            )
+            .unwrap();
+
+        let mut dims = f
+            .satellite
+            .inner
+            .world
+            .get::<&mut super::event::OutputDimensions>(output_entity)
+            .unwrap();
+        dims.width = 2560;
+        dims.height = 1600;
+        dims.rotated_90 = true;
+    }
+
+    // When rotated 90, physical width becomes height
+    {
+        let mut win_data = f
+            .satellite
+            .inner
+            .world
+            .get::<&mut super::WindowData>(window_entity)
+            .unwrap();
+        win_data.attrs.dims.width = 2800;
+        win_data.attrs.dims.height = 4480;
+    }
+
+    let (scale_x, scale_y) =
+        super::event::get_surface_input_scales(&f.satellite.inner.world, window_entity);
+
+    assert!((scale_x - 1.75).abs() < 1e-5);
+    assert!((scale_y - 1.75).abs() < 1e-5);
+}
+
+#[test]
+fn test_base_scale_override() {
+    let (mut f, _comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    f.satellite.inner.base_scale_override = Some(1.0);
+
+    let (_, _) = f.new_output(0, 0);
+
+    let output_entity = f
+        .satellite
+        .inner
+        .world
+        .query::<&super::event::OutputDimensions>()
+        .iter()
+        .map(|(e, _)| e)
+        .next()
+        .unwrap();
+
+    f.satellite
+        .inner
+        .world
+        .insert_one(
+            output_entity,
+            super::event::TrueOutputScaleFactor(super::event::OutputScaleFactor::Fractional(
+                1.75,
+            )),
+        )
+        .unwrap();
+
+    f.satellite.inner.updated_outputs.push(output_entity);
+    f.satellite.update_compositor_scaling_state();
+
+    // assert 1.0 overrides 1.75
+    assert_eq!(f.satellite.inner.global_scale, 1.0);
+}
+
+#[test]
+fn maximized() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    f.satellite.set_maximized(win, SetState::Add);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    f.satellite.set_maximized(win, SetState::Remove);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    f.satellite.set_maximized(win, SetState::Toggle);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    f.satellite.set_maximized(win, SetState::Toggle);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    f.testwl
+        .configure_toplevel(id, 800, 600, vec![xdg_toplevel::State::Maximized]);
+    f.run();
+    f.run();
+    assert!(f.satellite.connection.windows[&win].maximized);
+
+    f.testwl.configure_toplevel(id, 800, 600, vec![]);
+    f.run();
+    f.run();
+    assert!(!f.satellite.connection.windows[&win].maximized);
+}
+
+#[test]
+fn maximized_pre_mapping() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(2);
+
+    let data = WindowData {
+        mapped: true,
+        dims: WindowDims {
+            x: 0,
+            y: 0,
+            width: 50,
+            height: 50,
+        },
+        fullscreen: false,
+        maximized: false,
+    };
+    f.new_window(win, false, data);
+
+    // Set maximized before mapping
+    f.satellite.set_maximized(win, SetState::Add);
+
+    let (buffer, surface) = comp.create_surface();
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    f.run();
+    f.run();
+
+    let id = f.check_new_surface();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+}
+
+#[test]
+fn input_region_scaling() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+
+    let surface_entity = f.satellite.windows[&win];
+    f.satellite
+        .world
+        .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
+        .unwrap()
+        .0 = 2.0;
+
+    let region = comp.create_region();
+    region
+        .send_request(Req::<WlRegion>::Add {
+            x: 20,
+            y: 40,
+            width: 200,
+            height: 100,
+        })
+        .unwrap();
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion {
+            region: Some(region.obj.clone()),
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    // Scale 2.0 downsamples [20, 40, 200, 100] to [10, 20, 100, 50]
+    assert_eq!(
+        surface_data.input_region,
+        Some(vec![(10, 20, 100, 50)])
+    );
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion { region: None })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(surface_data.input_region, None);
+}
+
+#[test]
+fn input_region_complex_polygon_and_negative_coords() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+
+    let surface_entity = f.satellite.windows[&win];
+    f.satellite
+        .world
+        .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
+        .unwrap()
+        .0 = 1.5;
+
+    let region = comp.create_region();
+    region
+        .send_request(Req::<WlRegion>::Add {
+            x: -60,
+            y: -30,
+            width: 60,
+            height: 30,
+        })
+        .unwrap();
+    region
+        .send_request(Req::<WlRegion>::Add {
+            x: 0,
+            y: -30,
+            width: 60,
+            height: 30,
+        })
+        .unwrap();
+    region
+        .send_request(Req::<WlRegion>::Add {
+            x: 60,
+            y: -30,
+            width: 60,
+            height: 30,
+        })
+        .unwrap();
+    region
+        .send_request(Req::<WlRegion>::Subtract {
+            x: 10,
+            y: -20,
+            width: 20,
+            height: 10,
+        })
+        .unwrap();
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion {
+            region: Some(region.obj.clone()),
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    let rects = surface_data.input_region.as_ref().unwrap();
+    assert_eq!(rects.len(), 3);
+
+    assert_eq!(rects[0].0 + rects[0].2, rects[1].0);
+    assert_eq!(rects[1].0 + rects[1].2, rects[2].0);
+
+    assert_eq!(rects[0], (-40, -20, 40, 20));
+    assert_eq!(rects[1], (0, -20, 40, 20));
+    assert_eq!(rects[2], (40, -20, 40, 20));
+}
+
+#[test]
+fn test_set_input_region_with_compositor_scaling_does_not_panic() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+
+    let surface_entity = f.satellite.windows[&win];
+    f.satellite
+        .world
+        .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
+        .unwrap()
+        .0 = 2.0;
+
+    let region = comp.create_region();
+    region
+        .send_request(Req::<WlRegion>::Add {
+            x: 40,
+            y: 80,
+            width: 400,
+            height: 200,
+        })
+        .unwrap();
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion {
+            region: Some(region.obj.clone()),
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(
+        surface_data.input_region,
+        Some(vec![(20, 40, 200, 100)])
+    );
+
+    let region2 = comp.create_region();
+    region2
+        .send_request(Req::<WlRegion>::Add {
+            x: 10,
+            y: 20,
+            width: 50,
+            height: 60,
+        })
+        .unwrap();
+    region2
+        .send_request(Req::<WlRegion>::Add {
+            x: 100,
+            y: 120,
+            width: 80,
+            height: 40,
+        })
+        .unwrap();
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion {
+            region: Some(region2.obj.clone()),
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(
+        surface_data.input_region,
+        Some(vec![(5, 10, 25, 30), (50, 60, 40, 20)])
+    );
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion { region: None })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(surface_data.input_region, None);
+}
+
+#[test]
+fn maximized_rapid_toggles_and_idempotence() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    for _ in 0..5 {
+        f.satellite.set_maximized(win, SetState::Add);
+    }
+    f.run();
+    f.run();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(
+        data.toplevel()
+            .states
+            .iter()
+            .filter(|&&s| s == xdg_toplevel::State::Maximized)
+            .count(),
+        1
+    );
+
+    for i in 0..4 {
+        f.satellite.set_maximized(win, SetState::Toggle);
+        f.run();
+        f.run();
+        let data = f.testwl.get_surface_data(id).unwrap();
+        let is_max = data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized);
+        assert_eq!(is_max, i % 2 == 1);
+    }
+
+    for _ in 0..5 {
+        f.satellite.set_maximized(win, SetState::Remove);
+    }
+    f.run();
+    f.run();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+}
+
+#[test]
+fn surface_destroy_with_active_input_region() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+
+    for i in 1..=5 {
+        let region = comp.create_region();
+        region
+            .send_request(Req::<WlRegion>::Add {
+                x: i * 10,
+                y: i * 10,
+                width: 100,
+                height: 100,
+            })
+            .unwrap();
+        surface
+            .send_request(Req::<WlSurface>::SetInputRegion {
+                region: Some(region.obj),
+            })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+        f.run();
+    }
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(data.input_region, Some(vec![(50, 50, 100, 100)]));
+
+    f.satellite.unmap_window(win);
+    f.satellite.destroy_window(win);
+    surface.obj.destroy();
+    f.run();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(id).is_none());
+}
