@@ -2515,7 +2515,10 @@ fn fractional_scale_toplevel_device_size_matches_viewport() {
     // Unpatched, the L = 1150/1151/1154/1155 cases fail (device is 1 px short) and
     // L = 1152/1153 pass, because those are the sizes where truncating and rounding agree.
     const SCALE: f64 = 1.25;
-    const HEIGHT: u16 = 1438;
+
+    // A multiple of 4, so that HEIGHT * SCALE is a whole number: the height then comes out the
+    // same whether it is rounded or truncated, and only the width shows the difference.
+    const HEIGHT: u16 = 1440;
 
     let mut f = TestFixture::new_pre_connect(|testwl| {
         testwl.enable_fractional_scale();

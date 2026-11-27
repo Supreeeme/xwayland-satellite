@@ -306,9 +306,10 @@ impl SurfaceEvents {
             // smaller than the rect the compositor draws, so it rescales and the window looks
             // slightly blurry. See the `fractional_scale_toplevel_device_size_matches_viewport`
             // test. `f64::round` is half-away-from-zero, and the `as` casts saturate.
-            // A popup's configured logical size comes from the positioner hint, which rounds up
-            // so it never understates the X11 geometry; truncating is the exact inverse of that,
-            // so the X11 popup keeps the size its client chose.
+            // Popups keep the rounding they had before. Their logical size comes from the
+            // positioner, which rounds up, so rounding it again here would resize them. Rounding
+            // down does not always give the client's size back either (4 px at 1.25 comes back as
+            // 5), but that is older than this change and left alone.
             let snap = |v: f64| -> f64 {
                 if matches!(role, SurfaceRole::Toplevel(_)) {
                     v.round()
@@ -316,10 +317,10 @@ impl SurfaceEvents {
                     v.trunc()
                 }
             };
-            let x = (pending.x.max(0) as f64 * scale_factor.0).round() as i32
-                + window_data.output_offset.x;
-            let y = (pending.y.max(0) as f64 * scale_factor.0).round() as i32
-                + window_data.output_offset.y;
+            let x =
+                snap(pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
+            let y =
+                snap(pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
             let width = if pending.width > 0 {
                 snap(pending.width as f64 * scale_factor.0) as u16
             } else {
@@ -502,12 +503,20 @@ pub(super) fn update_surface_viewport(
     let dims = &window_data.attrs.dims;
     let size_hints = &window_data.attrs.size_hints;
 
-    // Invert the logical -> device scaling done in the configure handler (`event.rs`, the
-    // `xdg_surface::Event::Configure` arm): that side rounds half-up, so this side must round
-    // half-up too, or the viewport destination drifts by a pixel per round trip and the committed
-    // buffer no longer matches the rect the compositor draws.
-    let width = (dims.width as f64 / scale_factor.0).round() as i32;
-    let height = (dims.height as f64 / scale_factor.0).round() as i32;
+    // This undoes the scaling done in `xdg_event` (`xdg_surface::Event::Configure`). A toplevel
+    // rounds half-up there, so it must round half-up here too: otherwise the destination moves by
+    // a pixel every time the size goes back and forth, and the buffer no longer has the size of
+    // the rect the compositor draws. Popups keep rounding up, as before.
+    let is_toplevel = matches!(role, Some(SurfaceRole::Toplevel(_)));
+    let to_logical = |device: f64| -> f64 {
+        if is_toplevel {
+            device.round()
+        } else {
+            device.ceil()
+        }
+    };
+    let width = to_logical(dims.width as f64 / scale_factor.0) as i32;
+    let height = to_logical(dims.height as f64 / scale_factor.0) as i32;
     if width > 0 && height > 0 {
         viewport.set_destination(width, height);
     }
