@@ -12,7 +12,7 @@ rustix = "1.1.2"
 all = "deny"
 
 [workspace.package]
-rust-version = "1.85.0"
+rust-version = "1.88.0"
 edition = "2024"
 
 [package]
