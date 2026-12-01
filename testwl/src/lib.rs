@@ -233,7 +233,13 @@ struct DataSourceData {
 struct Output {
     name: String,
     xdg: Option<ZxdgOutputV1>,
-    global_id: Option<GlobalId>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputInitData {
+    pub pos: Vec2,
+    pub size: Vec2,
+    pub name: Option<String>,
 }
 
 struct KeyboardState {
@@ -261,13 +267,13 @@ struct PointerState {
 struct State {
     surfaces: HashMap<SurfaceId, SurfaceData>,
     outputs: HashMap<WlOutput, Output>,
+    output_globals: HashMap<String, GlobalId>,
     positioners: HashMap<PositionerId, PositionerState>,
     buffers: HashMap<WlBuffer, Vec2>,
     begin: Instant,
     last_surface_id: Option<SurfaceId>,
     created_surfaces: Vec<SurfaceId>,
     last_output: Option<WlOutput>,
-    last_output_global: Option<GlobalId>,
     output_counter: u32,
     callbacks: Vec<WlCallback>,
     seat: Option<WlSeat>,
@@ -294,12 +300,12 @@ impl Default for State {
             surfaces: Default::default(),
             created_surfaces: Default::default(),
             outputs: Default::default(),
+            output_globals: Default::default(),
             buffers: Default::default(),
             positioners: Default::default(),
             begin: Instant::now(),
             last_surface_id: None,
             last_output: None,
-            last_output_global: None,
             output_counter: 0,
             callbacks: Vec::new(),
             seat: None,
@@ -577,28 +583,9 @@ impl Server {
         &self.state.created_surfaces
     }
 
-    /// Finish the initialization of an output created by `new_output`.
-    /// This function must be called after the globals have been dispatched in order to use the
-    /// output on the server side created by `new_output` (this function's return value).
     #[track_caller]
-    pub fn finalize_output(&mut self, x: i32, y: i32) -> WlOutput {
-        let output_s = self.state.last_output.take().expect("No new outputs");
-        let output_data = self.state.outputs.get_mut(&output_s).unwrap();
-        output_data.global_id = self.state.last_output_global.take();
-        output_s.geometry(
-            x,
-            y,
-            0,
-            0,
-            wl_output::Subpixel::None,
-            "xwls".to_string(),
-            "fake monitor".to_string(),
-            wl_output::Transform::Normal,
-        );
-        output_s.mode(wl_output::Mode::Current, 1000, 1000, 0);
-        output_s.done();
-        self.dispatch();
-        output_s
+    pub fn take_last_output(&mut self) -> WlOutput {
+        self.state.last_output.take().expect("No new outputs")
     }
 
     pub fn get_object<T: Resource + 'static>(
@@ -864,8 +851,16 @@ impl Server {
         self.display.flush_clients().unwrap();
     }
 
-    pub fn new_output(&mut self) {
-        self.state.last_output_global = Some(self.dh.create_global::<State, WlOutput, _>(4, ()));
+    pub fn new_output(&mut self, data: Option<OutputInitData>) {
+        self.state.output_counter += 1;
+        let name = data
+            .as_ref()
+            .and_then(|d| d.name.clone())
+            .unwrap_or(format!("WL-{}", self.state.output_counter));
+        let last_output_global = self
+            .dh
+            .create_global::<State, WlOutput, _>(4, (data, name.clone()));
+        self.state.output_globals.insert(name, last_output_global);
         self.display.flush_clients().unwrap();
     }
 
@@ -903,7 +898,8 @@ impl Server {
 
     pub fn remove_output(&mut self, output: WlOutput) {
         let output = self.state.outputs.remove(&output).unwrap();
-        self.dh.remove_global::<State>(output.global_id.unwrap());
+        let output_global = self.state.output_globals.remove(&output.name).unwrap();
+        self.dh.remove_global::<State>(output_global);
         self.display.flush_clients().unwrap();
     }
 
@@ -1137,39 +1133,49 @@ impl Dispatch<ZxdgOutputV1, WlOutput> for State {
     }
 }
 
-impl GlobalDispatch<WlOutput, ()> for State {
+impl GlobalDispatch<WlOutput, (Option<OutputInitData>, String)> for State {
     fn bind(
         state: &mut Self,
         _: &DisplayHandle,
         _: &Client,
         resource: wayland_server::New<WlOutput>,
-        _: &(),
+        data: &(Option<OutputInitData>, String),
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
-        let output = data_init.init(resource, ());
-        state.output_counter += 1;
-        let name = format!("WL-{}", state.output_counter);
-        output.name(name.clone());
+        let output = data_init.init(resource, data.clone());
+        if let Some(ref data) = data.0 {
+            output.geometry(
+                data.pos.x,
+                data.pos.y,
+                0,
+                0,
+                wl_output::Subpixel::None,
+                "xwls".to_string(),
+                "fake monitor".to_string(),
+                wl_output::Transform::Normal,
+            );
+            output.mode(wl_output::Mode::Current, data.size.x, data.size.y, 0);
+        }
+        output.name(data.1.clone());
         output.done();
         state.outputs.insert(
             output.clone(),
             Output {
-                name,
+                name: data.1.clone(),
                 xdg: None,
-                global_id: None,
             },
         );
         state.last_output = Some(output);
     }
 }
 
-impl Dispatch<WlOutput, ()> for State {
+impl Dispatch<WlOutput, (Option<OutputInitData>, String)> for State {
     fn request(
         _: &mut Self,
         _: &Client,
         _: &WlOutput,
         _: <WlOutput as Resource>::Request,
-        _: &(),
+        _: &(Option<OutputInitData>, String),
         _: &DisplayHandle,
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
