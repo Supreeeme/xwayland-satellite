@@ -98,15 +98,15 @@ impl<S: X11Selection> InnerServerState<S> {
             events.cancelled = false;
         }
 
-        if state.source.is_none() {
-            if let Some(offer) = T::take_offer(&mut events.offer) {
-                let mime_types = T::get_mimes(&offer);
-                let foreign = ForeignSelection {
-                    mime_types,
-                    inner: offer,
-                };
-                state.source = Some(SelectionData::Foreign(foreign));
-            }
+        if state.source.is_none()
+            && let Some(offer) = T::take_offer(&mut events.offer)
+        {
+            let mime_types = T::get_mimes(&offer);
+            let foreign = ForeignSelection {
+                mime_types,
+                inner: offer,
+            };
+            state.source = Some(SelectionData::Foreign(foreign));
         }
     }
 

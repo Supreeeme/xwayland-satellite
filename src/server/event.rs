@@ -104,13 +104,13 @@ impl Event for SurfaceEvents {
 
                     entity.get::<&mut SurfaceScaleFactor>().unwrap().0 = factor;
 
-                    if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied() {
-                        if update_output_scale(
+                    if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied()
+                        && update_output_scale(
                             state.world.query_one(output).unwrap(),
                             OutputScaleFactor::Fractional(factor),
-                        ) {
-                            state.updated_outputs.push(output);
-                        }
+                        )
+                    {
+                        state.updated_outputs.push(output);
                     }
                     if entity.has::<WindowData>() {
                         update_surface_viewport(
@@ -309,14 +309,14 @@ impl SurfaceEvents {
             };
             let height = if pending.height > 0 {
                 let mut logical_height = pending.height;
-                if let SurfaceRole::Toplevel(Some(toplevel)) = role {
-                    if let Some(d) = &toplevel.decoration.satellite {
-                        let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
-                        if d.will_draw_decorations(surface_width) {
-                            logical_height = (logical_height
-                                - DecorationsDataSatellite::TITLEBAR_HEIGHT)
-                                .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
-                        }
+                if let SurfaceRole::Toplevel(Some(toplevel)) = role
+                    && let Some(d) = &toplevel.decoration.satellite
+                {
+                    let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
+                    if d.will_draw_decorations(surface_width) {
+                        logical_height = (logical_height
+                            - DecorationsDataSatellite::TITLEBAR_HEIGHT)
+                            .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
                     }
                 }
                 (logical_height as f64 * scale_factor.0) as u16
@@ -502,10 +502,10 @@ pub(super) fn update_surface_viewport(
     }
     debug!("{} viewport: {width}x{height}", surface.id());
 
-    if let Some(hints) = size_hints {
-        if let Some(data) = toplevel_data {
-            update_size_hints(data, hints, scale_factor.0);
-        };
+    if let Some(hints) = size_hints
+        && let Some(data) = toplevel_data
+    {
+        update_size_hints(data, hints, scale_factor.0);
     }
 }
 

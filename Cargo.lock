@@ -910,7 +910,6 @@ name = "testwl"
 version = "0.1.0"
 dependencies = [
  "rustix",
- "rustversion",
  "wayland-protocols",
  "wayland-server",
  "wl_drm",
