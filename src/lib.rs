@@ -216,7 +216,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
 
     #[cfg(feature = "systemd")]
     {
-        match sd_notify::notify(true, &[sd_notify::NotifyState::Ready]) {
+        match sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
             Ok(()) => info!("Successfully notified systemd of ready state."),
             Err(e) => log::warn!("Systemd notify failed: {e:?}"),
         }
