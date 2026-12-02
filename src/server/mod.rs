@@ -2,6 +2,7 @@ mod clientside;
 mod decoration;
 mod dispatch;
 mod event;
+mod input_region;
 pub(crate) mod selection;
 #[cfg(test)]
 mod tests;
@@ -115,6 +116,22 @@ struct WindowAttributes {
 }
 
 impl WindowAttributes {
+    fn is_chatgpt_mini_overlay(&self) -> bool {
+        self.override_redirect
+            && self.transient_for.is_none()
+            && self
+                .class
+                .as_deref()
+                .is_some_and(|class| class.eq_ignore_ascii_case("ChatGPT"))
+            && self
+                .title
+                .as_ref()
+                .is_some_and(|title| title.name() == "ChatGPT")
+            && self
+                .size_hints
+                .is_some_and(|hints| hints.min_size.is_some() && hints.min_size == hints.max_size)
+    }
+
     fn require_wm_focus(&self) -> bool {
         !self.override_redirect && (self.has_take_focus || self.accepts_input)
     }
@@ -195,6 +212,10 @@ enum SurfaceRole {
 }
 
 impl SurfaceRole {
+    fn is_mini_overlay(&self) -> bool {
+        matches!(self, Self::Popup(Some(popup)) if popup.mini_overlay)
+    }
+
     fn xdg(&self) -> Option<&XdgSurfaceData> {
         match self {
             SurfaceRole::Toplevel(t) => t.as_ref().map(|t| &t.xdg),
@@ -245,6 +266,7 @@ struct ToplevelData {
 
 #[derive(Debug)]
 struct PopupData {
+    mini_overlay: bool,
     popup: XdgPopup,
     positioner: XdgPositioner,
     xdg: XdgSurfaceData,
@@ -712,6 +734,7 @@ impl<C: XConnection> ServerState<C> {
                             &self.world,
                             self.world.query_one(surface).unwrap(),
                         );
+                        self.refresh_mini_input_region(surface);
                     }
                 }
             }
@@ -818,6 +841,21 @@ impl<C: XConnection> ServerState<C> {
 }
 
 impl<S: X11Selection + 'static> InnerServerState<S> {
+    fn refresh_mini_input_region(&self, entity: Entity) {
+        type MiniInput<'a> = (
+            &'a SurfaceRole,
+            &'a input_region::SurfaceInputRegion,
+            &'a client::wl_surface::WlSurface,
+            &'a SurfaceScaleFactor,
+        );
+        let mut query = self.world.query_one::<MiniInput<'_>>(entity).unwrap();
+        if let Some((role, region, surface, scale)) = query.get() {
+            if role.is_mini_overlay() {
+                region.apply(surface, &self.compositor, &self.qh, scale.0);
+            }
+        }
+    }
+
     pub fn clientside_fd(&self) -> BorrowedFd<'_> {
         self.queue.as_fd()
     }
@@ -1639,8 +1677,31 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             (parent_window.attrs.dims.width as f64 / initial_scale).ceil() as i32,
             (parent_window.attrs.dims.height as f64 / initial_scale).ceil() as i32,
         );
-        positioner
-            .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
+        // Mini embeds the drawable content deep inside a transparent canvas, often larger
+        // than the output. Sliding that canvas changes the visible pet's drag position.
+        let mini_overlay = std::env::var_os("NIRI_SOCKET").is_some()
+            && window.attrs.is_chatgpt_mini_overlay()
+            && self
+                .world
+                .query::<&OutputDimensions>()
+                .iter()
+                .any(|(_, output)| {
+                    output.height > 0 && i32::from(window.attrs.dims.height) > output.height
+                });
+        let adjustment = if mini_overlay {
+            ConstraintAdjustment::empty()
+        } else {
+            ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY
+        };
+        positioner.set_constraint_adjustment(adjustment);
+        if mini_overlay {
+            debug!("preserving ChatGPT Mini popup position");
+            let data = self.world.entity(entity).unwrap();
+            if let Some(region) = data.get::<&input_region::SurfaceInputRegion>() {
+                let surface = data.get::<&client::wl_surface::WlSurface>().unwrap();
+                region.apply(&surface, &self.compositor, &self.qh, initial_scale);
+            }
+        }
         let popup = xdg.get_popup(
             Some(&parent_role.xdg().unwrap().surface),
             &positioner,
@@ -1649,6 +1710,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
 
         PopupData {
+            mini_overlay,
             popup,
             positioner,
             xdg: XdgSurfaceData {

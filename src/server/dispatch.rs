@@ -1,5 +1,6 @@
 use super::*;
 use hecs::{CommandBuffer, DynamicBundle};
+use input_region::{RegionData, RegionOperation, SurfaceInputRegion};
 use log::{debug, error, trace, warn};
 use macros::simple_event_shunt;
 use std::sync::{Arc, OnceLock};
@@ -161,6 +162,7 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 viewport.destroy();
 
                 cmd.remove::<event::SurfaceBundle>(*entity);
+                cmd.remove_one::<SurfaceInputRegion>(*entity);
                 if let Some(f) = fractional {
                     f.destroy();
                     cmd.remove_one::<WpFractionalScaleV1>(*entity);
@@ -170,8 +172,21 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 client.set_buffer_scale(scale);
             }
             Request::<WlSurface>::SetInputRegion { region } => {
-                let region = region.as_ref().map(|r| r.data().unwrap());
-                client.set_input_region(region);
+                let region = region.as_ref().map(|r| r.data::<RegionData>().unwrap());
+                let mini_overlay = role.as_deref().is_some_and(SurfaceRole::is_mini_overlay);
+                if let Some(region) = region {
+                    let snapshot = SurfaceInputRegion::from(region);
+                    if mini_overlay {
+                        let scale = data.get::<&SurfaceScaleFactor>().unwrap().0;
+                        snapshot.apply(&client, &state.compositor, &state.qh, scale);
+                    } else {
+                        client.set_input_region(Some(&region.client));
+                    }
+                    cmd.insert_one(*entity, snapshot);
+                } else {
+                    client.set_input_region(None);
+                    cmd.remove_one::<SurfaceInputRegion>(*entity);
+                }
             }
             other => warn!("unhandled surface request: {other:?}"),
         }
@@ -183,22 +198,38 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
     }
 }
 
-impl<S: X11Selection> Dispatch<WlRegion, client::wl_region::WlRegion> for InnerServerState<S> {
+impl<S: X11Selection> Dispatch<WlRegion, RegionData> for InnerServerState<S> {
     fn request(
         _: &mut Self,
         _: &wayland_server::Client,
         _: &WlRegion,
         request: <WlRegion as Resource>::Request,
-        client: &client::wl_region::WlRegion,
+        region: &RegionData,
         _: &DisplayHandle,
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
-        macros::simple_event_shunt! {
-            client, request: wl_region::Request => [
-                Add { x, y, width, height },
-                Subtract { x, y, width, height },
-                Destroy
-            ]
+        use wl_region::Request::*;
+        match request {
+            Add {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                region.client.add(x, y, width, height);
+                region.record(RegionOperation::Add, x, y, width, height);
+            }
+            Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                region.client.subtract(x, y, width, height);
+                region.record(RegionOperation::Subtract, x, y, width, height);
+            }
+            Destroy => region.client.destroy(),
+            _ => unreachable!("unhandled region request"),
         }
     }
 }
@@ -243,7 +274,7 @@ impl<S: X11Selection>
             }
             Request::<WlCompositor>::CreateRegion { id } => {
                 let c_region = client.create_region(&state.qh, ());
-                data_init.init(id, c_region);
+                data_init.init(id, RegionData::new(c_region));
             }
             other => {
                 warn!("unhandled wlcompositor request: {other:?}");
@@ -893,7 +924,7 @@ impl<S: X11Selection> Dispatch<ConfinedPointerServer, Entity> for InnerServerSta
         simple_event_shunt! {
             client, request: cp::Request => [
                 SetRegion {
-                    |region| region.as_ref().map(|r| r.data().unwrap())
+                    |region| region.as_ref().map(|r| &r.data::<RegionData>().unwrap().client)
                 },
                 Destroy
             ]
@@ -979,7 +1010,9 @@ impl<S: X11Selection>
                     client.confine_pointer(
                         &c_surface,
                         &c_ptr,
-                        region.as_ref().map(|r| r.data().unwrap()),
+                        region
+                            .as_ref()
+                            .map(|r| &r.data::<RegionData>().unwrap().client),
                         convert_wenum(lifetime),
                         &state.qh,
                         entity,
@@ -1012,7 +1045,9 @@ impl<S: X11Selection>
                     client.lock_pointer(
                         &c_surface,
                         &c_ptr,
-                        region.as_ref().map(|r| r.data().unwrap()),
+                        region
+                            .as_ref()
+                            .map(|r| &r.data::<RegionData>().unwrap().client),
                         convert_wenum(lifetime),
                         &state.qh,
                         entity,
