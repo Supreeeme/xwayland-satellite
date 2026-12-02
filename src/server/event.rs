@@ -599,7 +599,7 @@ impl Event for client::wl_pointer::Event {
                     .copied()
                     .is_some_and(|key| state.world.contains(key))
                 {
-                    trace!("resending enter ({serial}) before {}", event_str);
+                    trace!("resending enter ({serial}) before {event_str}");
                     let enter_event = client::wl_pointer::Event::Enter {
                         serial: *serial,
                         surface: surface.clone(),
@@ -1367,7 +1367,7 @@ impl OutputEvent {
                     .name(name.clone());
                 state.world.insert(target, (OutputName(name),)).unwrap();
             }
-            Event::Done {} => {
+            Event::Done => {
                 let Ok((output, xdg)) = state
                     .world
                     .query_one_mut::<(&WlOutput, Option<&XdgOutputServer>)>(target)

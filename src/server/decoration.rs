@@ -339,7 +339,12 @@ impl DecorationsBox {
 
 fn draw_pixmap_to_buffer(pixmap: &Pixmap, buffer: &mut [u8]) {
     // TODO: support big endian?
-    for (data, pixel) in buffer.chunks_exact_mut(4).zip(pixmap.pixels()) {
+    for (data, pixel) in buffer
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(pixmap.pixels())
+    {
         data[0] = pixel.blue();
         data[1] = pixel.green();
         data[2] = pixel.red();
