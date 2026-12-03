@@ -93,8 +93,7 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
     ) {
         let data = state.world.entity(*entity).unwrap();
         let mut role = data.get::<&mut SurfaceRole>();
-        let xdg = role.as_ref().and_then(|role| role.xdg());
-        let configured = xdg.is_none_or(|xdg| xdg.configured);
+        let configured = role.as_deref().is_none_or(SurfaceRole::configured);
         let client = data.get::<&client::wl_surface::WlSurface>().unwrap();
 
         let mut cmd = CommandBuffer::new();
@@ -184,7 +183,11 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                     }
                     cmd.insert_one(*entity, snapshot);
                 } else {
-                    client.set_input_region(None);
+                    if matches!(role.as_deref(), Some(SurfaceRole::MiniLayer(_))) {
+                        mini_layer::clear_layer_input(&state.compositor, &state.qh, &client);
+                    } else {
+                        client.set_input_region(None);
+                    }
                     cmd.remove_one::<SurfaceInputRegion>(*entity);
                 }
             }

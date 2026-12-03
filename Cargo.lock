@@ -1321,6 +1321,7 @@ dependencies = [
  "vergen-gitcl",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "wayland-server",
  "wl_drm",
  "xcb",
