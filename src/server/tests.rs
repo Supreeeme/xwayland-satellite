@@ -2504,18 +2504,17 @@ fn fractional_scale_popup() {
 
 #[test]
 fn fractional_scale_toplevel_device_size_matches_viewport() {
-    // Regression for https://github.com/Supreeeme/xwayland-satellite/issues/479 and the niri
-    // `scale 1.25` report: a compositor snaps a *logical* size to whole device pixels (niri rounds
-    // half-up, and so do GTK and Qt). xwayland-satellite commits the X11 window size as the buffer
-    // size, so if it truncates instead of rounding, the compositor has to rescale by
-    // (dst * scale) / device — a 1-device-pixel mismatch that reads as "slightly blurry".
+    // Regression for https://github.com/Supreeeme/xwayland-satellite/issues/479:
+    // `wp_fractional_scale_v1` specifies that toplevel sizes are rounded halfway away from zero.
+    // xwayland-satellite commits the X11 window size as the buffer size, so truncating commits a
+    // buffer 1 device pixel short whenever the fraction is >= 0.5, forcing the compositor to
+    // rescale ("slightly blurry").
     //
-    // The test never hardcodes a magic size: it asserts the round trip is the identity,
-    // `device == round(viewport_dst * scale)`, for every residue of `logical * 1.25` mod 4.
-    // Unpatched, the L = 1150/1151/1154/1155 cases fail (device is 1 px short) and
-    // L = 1152/1153 pass, because those are the sizes where truncating and rounding agree.
-    const SCALE: f64 = 1.25;
-    const HEIGHT: u16 = 1438;
+    // Assert the round-trip identity `device == round(viewport_dst * scale)` across every residue
+    // for both a dyadic scale (150/120 = 1.25) and a repeating one (140/120 = 7/6).
+
+    // Multiple of both 4 and 6 so HEIGHT * scale is exact at 1.25 and 7/6.
+    const HEIGHT: u16 = 1440;
 
     let mut f = TestFixture::new_pre_connect(|testwl| {
         testwl.enable_fractional_scale();
@@ -2525,78 +2524,117 @@ fn fractional_scale_toplevel_device_size_matches_viewport() {
 
     let toplevel = Window::new(1);
     let (_, toplevel_id) = f.create_toplevel(&comp, toplevel);
-
-    {
-        let surface_data = f.testwl.get_surface_data(toplevel_id).unwrap();
-        let fractional = surface_data
-            .fractional
-            .as_ref()
-            .expect("No fractional scale for surface");
-        fractional.preferred_scale((SCALE * 120.0) as u32); // scale is reported in 1/120ths
-    }
     f.testwl.move_surface_to_output(toplevel_id, &output);
     f.run();
-    f.run();
 
-    // Guard the test itself: at scale 1.0 truncating and rounding are identical, so a scale that
-    // failed to take would make this test pass against the very bug it exists to catch.
-    {
-        let entity = f.satellite.windows[&toplevel];
-        let scale = f
+    let cases: &[(u32, &[i32])] = &[
+        (150, &[1150, 1151, 1152, 1153, 1154, 1155]),
+        (140, &[1146, 1147, 1148, 1149, 1150, 1151]),
+    ];
+
+    for &(preferred_120, widths) in cases {
+        let scale = preferred_120 as f64 / 120.0;
+        {
+            let surface_data = f.testwl.get_surface_data(toplevel_id).unwrap();
+            surface_data
+                .fractional
+                .as_ref()
+                .expect("No fractional scale for surface")
+                .preferred_scale(preferred_120);
+        }
+        f.run();
+        f.run();
+
+        // Guard the test itself: at scale 1.0 truncating and rounding agree.
+        let actual_scale = f
             .satellite
             .world
-            .entity(entity)
+            .entity(f.satellite.windows[&toplevel])
             .unwrap()
             .get::<&super::event::SurfaceScaleFactor>()
             .expect("surface has no scale factor")
             .0;
-        assert_eq!(scale, SCALE, "fractional scale did not reach the surface");
+        assert_eq!(
+            actual_scale, scale,
+            "fractional scale did not reach surface"
+        );
+
+        for &logical in widths {
+            f.testwl.configure_toplevel(
+                toplevel_id,
+                logical,
+                HEIGHT as i32,
+                vec![xdg_toplevel::State::Activated],
+            );
+            f.run();
+
+            let dims = f.connection().window(toplevel).dims;
+            let surface_data = f.testwl.get_surface_data(toplevel_id).unwrap();
+            let viewport = surface_data.viewport.as_ref().expect("Missing viewport");
+
+            assert_eq!(
+                viewport.width, logical,
+                "scale {scale}, logical {logical}: viewport destination must stay at configured size"
+            );
+            assert_eq!(
+                viewport.height, HEIGHT as i32,
+                "scale {scale}, logical {logical}: viewport height"
+            );
+            assert_eq!(
+                dims.width,
+                (logical as f64 * scale).round() as u16,
+                "scale {scale}, logical {logical}: X11 width must match round(logical * scale)"
+            );
+            assert_eq!(
+                dims.height,
+                (HEIGHT as f64 * scale).round() as u16,
+                "scale {scale}, logical {logical}: X11 height"
+            );
+            assert_eq!(
+                dims.width,
+                (viewport.width as f64 * scale).round() as u16,
+                "scale {scale}, logical {logical}: buffer and compositor rect disagree"
+            );
+        }
     }
+}
 
-    for logical in [1150i32, 1151, 1152, 1153, 1154, 1155] {
-        f.testwl.configure_toplevel(
-            toplevel_id,
-            logical,
-            HEIGHT as i32,
-            vec![xdg_toplevel::State::Activated],
-        );
-        f.run();
+#[test]
+fn toplevel_tiny_dim_viewport_does_not_round_to_zero() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let (_, output) = f.new_output(0, 0);
 
-        let dims = f.connection().window(toplevel).dims;
-        let surface_data = f.testwl.get_surface_data(toplevel_id).unwrap();
-        let viewport = surface_data.viewport.as_ref().expect("Missing viewport");
+    let toplevel = Window::new(1);
+    let (_, toplevel_id) = f.create_toplevel(&comp, toplevel);
+    f.testwl
+        .get_surface_data(toplevel_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(360); // 3.0 scale
+    f.testwl.move_surface_to_output(toplevel_id, &output);
+    f.run();
+    f.run();
 
-        assert_eq!(
-            viewport.width, logical,
-            "logical {logical}: the viewport destination must be the configured logical size, \
-             otherwise the compositor's device rect drifts and the round trip creeps"
-        );
-        assert_eq!(
-            viewport.height, HEIGHT as i32,
-            "logical {logical}: viewport height"
-        );
-        assert_eq!(
-            dims.width,
-            (logical as f64 * SCALE).round() as u16,
-            "logical {logical}: the X11 (buffer) width must be round(logical * scale); \
-             truncating leaves the compositor rescaling by {}/{}",
-            (logical as f64 * SCALE) as u16,
-            (logical as f64 * SCALE).round() as u16,
-        );
-        assert_eq!(
-            dims.height,
-            (HEIGHT as f64 * SCALE).round() as u16,
-            "logical {logical}: the X11 (buffer) height must be round(logical * scale)"
-        );
+    f.reconfigure_window(
+        toplevel,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 100,
+        },
+        false,
+    );
+    f.run();
 
-        // The invariant, stated independently of any magic number: the buffer is exactly the rect
-        // the compositor will draw, so the mapping is 1:1.
-        assert_eq!(
-            dims.width,
-            (viewport.width as f64 * SCALE).round() as u16,
-            "logical {logical}: buffer and on-screen rect disagree — this is the blur"
-        );
-    }
+    let surface_data = f.testwl.get_surface_data(toplevel_id).unwrap();
+    let viewport = surface_data.viewport.as_ref().expect("Missing viewport");
+    assert_eq!((viewport.width, viewport.height), (1, 33));
 }
 
 #[test]
@@ -3289,8 +3327,8 @@ fn client_side_decorations_fractional_scale() {
         f.run();
         f.run();
 
-        let x_width = (100.0 * scale).floor() as u16;
-        let x_height = (content_height * scale) as u16;
+        let x_width = (100.0 * scale).round() as u16;
+        let x_height = (content_height * scale).round() as u16;
         let dims = f.connection().window(window).dims;
         assert_eq!(
             (dims.width, dims.height),

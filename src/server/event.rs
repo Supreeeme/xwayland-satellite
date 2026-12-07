@@ -300,18 +300,24 @@ impl SurfaceEvents {
             let (scale_factor, window, window_data, role) = query.get().unwrap();
 
             let window = *window;
-            // Round the logical -> device conversion half-up instead of truncating, to match what
-            // compositors do with fractional scaling (they snap the on-screen rect to whole device
-            // pixels, rounding half-up). Truncating here would commit a buffer one device pixel
-            // smaller than the rect the compositor draws, so it rescales and the window looks
-            // slightly blurry. See the `fractional_scale_toplevel_device_size_matches_viewport`
-            // test. `f64::round` is half-away-from-zero, and the `as` casts saturate.
-            let x = (pending.x.max(0) as f64 * scale_factor.0).round() as i32
-                + window_data.output_offset.x;
-            let y = (pending.y.max(0) as f64 * scale_factor.0).round() as i32
-                + window_data.output_offset.y;
+            // `wp_fractional_scale_v1` specifies that toplevel sizes are rounded halfway away from
+            // zero (`f64::round`). Truncating here would commit a buffer one device pixel smaller
+            // than the rect the compositor draws, forcing it to rescale and making text look
+            // slightly blurry. See `fractional_scale_toplevel_device_size_matches_viewport`.
+            // Popups keep truncating because their logical size comes from the positioner, which
+            // rounds up (`ceil`).
+            let is_toplevel = matches!(role, SurfaceRole::Toplevel(_));
+            let to_device = |v: f64| -> u16 {
+                if is_toplevel {
+                    v.round() as u16
+                } else {
+                    v as u16
+                }
+            };
+            let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
+            let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
             let width = if pending.width > 0 {
-                (pending.width as f64 * scale_factor.0).round() as u16
+                to_device(pending.width as f64 * scale_factor.0)
             } else {
                 window_data.attrs.dims.width
             };
@@ -319,7 +325,7 @@ impl SurfaceEvents {
                 let mut logical_height = pending.height;
                 if let SurfaceRole::Toplevel(Some(toplevel)) = role {
                     if let Some(d) = &toplevel.decoration.satellite {
-                        let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
+                        let surface_width = device_to_logical(width, scale_factor.0, true);
                         if d.will_draw_decorations(surface_width) {
                             logical_height = (logical_height
                                 - DecorationsDataSatellite::TITLEBAR_HEIGHT)
@@ -327,7 +333,7 @@ impl SurfaceEvents {
                         }
                     }
                 }
-                (logical_height as f64 * scale_factor.0).round() as u16
+                to_device(logical_height as f64 * scale_factor.0)
             } else {
                 window_data.attrs.dims.height
             };
@@ -478,6 +484,20 @@ impl SurfaceEvents {
     }
 }
 
+fn device_to_logical(device: u16, scale: f64, is_toplevel: bool) -> i32 {
+    if device == 0 {
+        return 0;
+    }
+    let scaled = device as f64 / scale;
+    if is_toplevel {
+        // Clamp positive sizes so tiny windows (e.g. 1 px at scale > 2) don't round to 0 and skip
+        // `wp_viewport.set_destination`.
+        (scaled.round() as i32).max(1)
+    } else {
+        scaled.ceil() as i32
+    }
+}
+
 pub(super) fn update_surface_viewport(
     world: &World,
     mut surface_query: hecs::QueryOne<(
@@ -492,12 +512,11 @@ pub(super) fn update_surface_viewport(
     let dims = &window_data.attrs.dims;
     let size_hints = &window_data.attrs.size_hints;
 
-    // Invert the logical -> device scaling done in the configure handler (`event.rs`, the
-    // `xdg_surface::Event::Configure` arm): that side rounds half-up, so this side must round
-    // half-up too, or the viewport destination drifts by a pixel per round trip and the committed
-    // buffer no longer matches the rect the compositor draws.
-    let width = (dims.width as f64 / scale_factor.0).round() as i32;
-    let height = (dims.height as f64 / scale_factor.0).round() as i32;
+    // Inverse of the logical -> device rounding in `xdg_event`: toplevels round half-away-from-zero
+    // so the viewport destination stays at the fixed point; popups keep rounding up.
+    let is_toplevel = matches!(role, Some(SurfaceRole::Toplevel(_)));
+    let width = device_to_logical(dims.width, scale_factor.0, is_toplevel);
+    let height = device_to_logical(dims.height, scale_factor.0, is_toplevel);
     if width > 0 && height > 0 {
         viewport.set_destination(width, height);
     }
