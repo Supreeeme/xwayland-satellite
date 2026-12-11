@@ -481,6 +481,17 @@ impl Connection {
         wid
     }
 
+    /// Checks events can be sent and received; useful for testing if main thread crashed
+    #[track_caller]
+    fn is_alive(&self) -> bool {
+        let req = &xcb::x::InternAtom {
+            only_if_exists: true,
+            name: b"WM_HINTS",
+        };
+        self.wait_for_reply(self.send_request(req))
+            .is_ok_and(|res| res.atom() == self.atoms.wm_hints)
+    }
+
     #[track_caller]
     fn map_window(&self, window: x::Window) {
         self.send_and_check_request(&x::MapWindow { window })
@@ -2573,4 +2584,24 @@ fn client_init_resize() {
         "Got wrong resizing edge: {:?}",
         data.resizing
     );
+}
+
+#[test]
+fn focus_data_unmapped_window() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+
+    let toplevel = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut conn, toplevel);
+
+    conn.unmap_window(toplevel);
+    f.testwl.focus_toplevel(surface);
+    f.wait_and_dispatch();
+
+    // Try to make a pop-up with the last_focused_toplevel being unmapped, and thus stale
+    // Current fallback is to make a toplevel, similar to override-redirect root windows
+    let win2 = conn.new_window(conn.root, 0, 0, 20, 20, true);
+    conn.map_window(win2);
+    f.wait_and_dispatch();
+    assert!(conn.is_alive());
 }

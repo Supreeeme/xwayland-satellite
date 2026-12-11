@@ -758,7 +758,10 @@ impl<C: XConnection> ServerState<C> {
                     self.connection.send_take_focus(window);
                 } else {
                     self.connection.focus_window(window, output_name);
-                    if !is_popup {
+                    if !is_popup
+                        && let Some(entity) = self.windows.get(&window)
+                        && self.world.get::<&SurfaceRole>(*entity).is_ok()
+                    {
                         self.last_focused_toplevel = Some(window);
                     }
                 }
@@ -1417,6 +1420,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let window_data = data.get::<&WindowData>().unwrap();
             if window_data.attrs.role.is_popup() {
                 popup_for = self.last_hovered.or(self.last_focused_toplevel);
+                if popup_for.is_none() {
+                    warn!(
+                        "window for {:?} marked popup but no parent; making toplevel",
+                        surface.id()
+                    );
+                }
             }
             splash = window_data.attrs.role == WindowRole::Splash;
 
