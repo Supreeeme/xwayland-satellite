@@ -883,6 +883,9 @@ impl XState {
                     server_state.set_win_decorations(window, decorations);
                 }
             }
+            x if x == self.atoms.net_wm_user_time => {
+                trace!("changed property _NET_WM_USER_TIME for {window:?}");
+            }
             _ => {
                 if log::log_enabled!(log::Level::Debug) {
                     debug!(
@@ -910,6 +913,7 @@ xcb::atoms_struct! {
         net_wm_cm_s0 => b"_NET_WM_CM_S0" only_if_exists = false,
         wm_check => b"_NET_SUPPORTING_WM_CHECK" only_if_exists = false,
         net_wm_name => b"_NET_WM_NAME" only_if_exists = false,
+        net_wm_user_time => b"_NET_WM_USER_TIME" only_if_exists = false,
         wm_pid => b"_NET_WM_PID" only_if_exists = false,
         net_wm_state => b"_NET_WM_STATE" only_if_exists = false,
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
