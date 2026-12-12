@@ -1,5 +1,6 @@
 use super::decoration::DecorationMarker;
 
+use super::mini_layer::{ZwlrLayerShellV1, ZwlrLayerSurfaceV1};
 use super::{GlobalName, ObjectEvent};
 use hecs::{Entity, World};
 use smithay_client_toolkit::{
@@ -182,6 +183,7 @@ delegate_noop!(MyWorld: ignore ZwpLinuxDmabufV1);
 delegate_noop!(MyWorld: ZwpRelativePointerManagerV1);
 delegate_noop!(MyWorld: ignore dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
 delegate_noop!(MyWorld: XdgPositioner);
+delegate_noop!(MyWorld: ZwlrLayerShellV1);
 delegate_noop!(MyWorld: WlShmPool);
 delegate_noop!(MyWorld: WpViewporter);
 delegate_noop!(MyWorld: WpViewport);
@@ -290,6 +292,7 @@ push_events!(WlBuffer);
 push_events!(XdgSurface);
 push_events!(XdgToplevel);
 push_events!(XdgPopup);
+push_events!(ZwlrLayerSurfaceV1);
 push_events!(WlSeat);
 push_events!(WlPointer);
 push_events!(WlOutput);

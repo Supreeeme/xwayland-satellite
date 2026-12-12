@@ -2,6 +2,8 @@ mod clientside;
 mod decoration;
 mod dispatch;
 mod event;
+mod input_region;
+mod mini_layer;
 pub(crate) mod selection;
 #[cfg(test)]
 mod tests;
@@ -15,6 +17,7 @@ use clientside::MyWorld;
 use decoration::{DecorationsData, DecorationsDataSatellite};
 use hecs::Entity;
 use log::{debug, error, warn};
+use mini_layer::{MiniLayer, ZwlrLayerShellV1};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::Timespec;
 use smithay_client_toolkit::activation::ActivationState;
@@ -115,6 +118,22 @@ struct WindowAttributes {
 }
 
 impl WindowAttributes {
+    fn is_chatgpt_mini_overlay(&self) -> bool {
+        self.override_redirect
+            && self.transient_for.is_none()
+            && self
+                .class
+                .as_deref()
+                .is_some_and(|class| class.eq_ignore_ascii_case("ChatGPT"))
+            && self
+                .title
+                .as_ref()
+                .is_some_and(|title| title.name() == "ChatGPT")
+            && self
+                .size_hints
+                .is_some_and(|hints| hints.min_size.is_some() && hints.min_size == hints.max_size)
+    }
+
     fn require_wm_focus(&self) -> bool {
         !self.override_redirect && (self.has_take_focus || self.accepts_input)
     }
@@ -192,13 +211,27 @@ struct SurfaceSerial([u32; 2]);
 enum SurfaceRole {
     Toplevel(Option<ToplevelData>),
     Popup(Option<PopupData>),
+    MiniLayer(MiniLayer),
 }
 
 impl SurfaceRole {
+    fn is_mini_overlay(&self) -> bool {
+        matches!(self, Self::MiniLayer(_))
+            || matches!(self, Self::Popup(Some(popup)) if popup.mini_overlay)
+    }
+
+    fn configured(&self) -> bool {
+        match self {
+            Self::MiniLayer(layer) => layer.configured,
+            _ => self.xdg().is_none_or(|xdg| xdg.configured),
+        }
+    }
+
     fn xdg(&self) -> Option<&XdgSurfaceData> {
         match self {
             SurfaceRole::Toplevel(t) => t.as_ref().map(|t| &t.xdg),
             SurfaceRole::Popup(p) => p.as_ref().map(|p| &p.xdg),
+            SurfaceRole::MiniLayer(_) => None,
         }
     }
 
@@ -206,6 +239,7 @@ impl SurfaceRole {
         match self {
             SurfaceRole::Toplevel(t) => t.as_mut().map(|t| &mut t.xdg),
             SurfaceRole::Popup(p) => p.as_mut().map(|p| &mut p.xdg),
+            SurfaceRole::MiniLayer(_) => None,
         }
     }
 
@@ -223,6 +257,7 @@ impl SurfaceRole {
                 p.popup.destroy();
                 p.xdg.surface.destroy();
             }
+            SurfaceRole::MiniLayer(layer) => layer.surface.destroy(),
             _ => {}
         }
     }
@@ -245,6 +280,7 @@ struct ToplevelData {
 
 #[derive(Debug)]
 struct PopupData {
+    mini_overlay: bool,
     popup: XdgPopup,
     positioner: XdgPositioner,
     xdg: XdgSurfaceData,
@@ -477,6 +513,7 @@ pub struct InnerServerState<S: X11Selection> {
     last_hovered: Option<x::Window>,
 
     xdg_wm_base: XdgWmBase,
+    layer_shell: Option<ZwlrLayerShellV1>,
     compositor: client::wl_compositor::WlCompositor,
     subcompositor: WlSubcompositor,
     shm: client::wl_shm::WlShm,
@@ -553,6 +590,9 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
 
+        let layer_shell = global_list
+            .bind::<ZwlrLayerShellV1, _, _>(&qh, 1..=4, ())
+            .ok();
         let selection_states = selection::SelectionStates::new(&global_list, &qh);
 
         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
@@ -578,6 +618,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             last_focused_toplevel: None,
             last_hovered: None,
             xdg_wm_base,
+            layer_shell,
             compositor,
             subcompositor,
             shm,
@@ -712,6 +753,7 @@ impl<C: XConnection> ServerState<C> {
                             &self.world,
                             self.world.query_one(surface).unwrap(),
                         );
+                        self.refresh_mini_input_region(surface);
                     }
                 }
             }
@@ -821,6 +863,21 @@ impl<C: XConnection> ServerState<C> {
 }
 
 impl<S: X11Selection + 'static> InnerServerState<S> {
+    fn refresh_mini_input_region(&self, entity: Entity) {
+        type MiniInput<'a> = (
+            &'a SurfaceRole,
+            &'a input_region::SurfaceInputRegion,
+            &'a client::wl_surface::WlSurface,
+            &'a SurfaceScaleFactor,
+        );
+        let mut query = self.world.query_one::<MiniInput<'_>>(entity).unwrap();
+        if let Some((role, region, surface, scale)) = query.get() {
+            if role.is_mini_overlay() {
+                region.apply(surface, &self.compositor, &self.qh, scale.0);
+            }
+        }
+    }
+
     pub fn clientside_fd(&self) -> BorrowedFd<'_> {
         self.queue.as_fd()
     }
@@ -1115,14 +1172,14 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         }
 
-        if self.xdg_wm_base.version() < 3 {
-            return;
-        }
-
         let mut query = data.query::<(&mut SurfaceRole, &SurfaceScaleFactor)>();
         let Some((role, scale_factor)) = query.get() else {
             return;
         };
+
+        if self.xdg_wm_base.version() < 3 && !matches!(role, SurfaceRole::MiniLayer(_)) {
+            return;
+        }
 
         match role {
             SurfaceRole::Popup(Some(popup)) => {
@@ -1142,6 +1199,18 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 drop(query);
                 drop(win);
                 update_surface_viewport(&self.world, self.world.query_one(data.entity()).unwrap());
+            }
+            SurfaceRole::MiniLayer(layer) => {
+                let configured = layer.configured;
+                win.attrs.dims = dims;
+                drop(query);
+                drop(win);
+                update_surface_viewport(&self.world, self.world.query_one(data.entity()).unwrap());
+                if configured {
+                    data.get::<&client::wl_surface::WlSurface>()
+                        .unwrap()
+                        .commit();
+                }
             }
             other => warn!("Non popup ({other:?}) being reconfigured, behavior may be off."),
         }
@@ -1404,7 +1473,6 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     /// Creates the appropriate xdg role (toplevel or popup) for the given window.
     /// Returns `true` if the created window is a toplevel.
     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
-        let xdg_surface;
         let mut popup_for = None;
         let mut fullscreen = false;
         let splash;
@@ -1414,8 +1482,6 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let surface = data.get::<&client::wl_surface::WlSurface>().unwrap();
             surface.attach(None, 0, 0);
             surface.commit();
-
-            xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
 
             let window_data = data.get::<&WindowData>().unwrap();
             if window_data.attrs.role.is_popup() {
@@ -1439,12 +1505,23 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             }
         }
 
-        let (role, is_toplevel) = if let Some(parent) = popup_for {
-            let data = self.create_popup(entity, xdg_surface, parent);
-            (SurfaceRole::Popup(Some(data)), false)
+        let (role, is_toplevel) = if let Some(layer) = self.create_mini_layer(entity, popup_for) {
+            (SurfaceRole::MiniLayer(layer), false)
         } else {
-            let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
-            (SurfaceRole::Toplevel(Some(data)), true)
+            let xdg_surface = {
+                let surface = self
+                    .world
+                    .get::<&client::wl_surface::WlSurface>(entity)
+                    .unwrap();
+                self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity)
+            };
+            if let Some(parent) = popup_for {
+                let data = self.create_popup(entity, xdg_surface, parent);
+                (SurfaceRole::Popup(Some(data)), false)
+            } else {
+                let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
+                (SurfaceRole::Toplevel(Some(data)), true)
+            }
         };
 
         let (surface_role, client) = self
@@ -1607,6 +1684,18 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
     }
 
+    fn is_mini_candidate(&self, attrs: &WindowAttributes) -> bool {
+        std::env::var_os("NIRI_SOCKET").is_some()
+            && attrs.is_chatgpt_mini_overlay()
+            && self
+                .world
+                .query::<&OutputDimensions>()
+                .iter()
+                .any(|(_, output)| {
+                    output.height > 0 && i32::from(attrs.dims.height) > output.height
+                })
+    }
+
     fn create_popup(&mut self, entity: Entity, xdg: XdgSurface, parent: x::Window) -> PopupData {
         let mut query = self
             .world
@@ -1647,8 +1736,23 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             (parent_window.attrs.dims.width as f64 / initial_scale).ceil() as i32,
             (parent_window.attrs.dims.height as f64 / initial_scale).ceil() as i32,
         );
-        positioner
-            .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
+        // Mini embeds the drawable content deep inside a transparent canvas, often larger
+        // than the output. Sliding that canvas changes the visible pet's drag position.
+        let mini_overlay = self.is_mini_candidate(&window.attrs);
+        let adjustment = if mini_overlay {
+            ConstraintAdjustment::empty()
+        } else {
+            ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY
+        };
+        positioner.set_constraint_adjustment(adjustment);
+        if mini_overlay {
+            debug!("preserving ChatGPT Mini popup position");
+            let data = self.world.entity(entity).unwrap();
+            if let Some(region) = data.get::<&input_region::SurfaceInputRegion>() {
+                let surface = data.get::<&client::wl_surface::WlSurface>().unwrap();
+                region.apply(&surface, &self.compositor, &self.qh, initial_scale);
+            }
+        }
         let popup = xdg.get_popup(
             Some(&parent_role.xdg().unwrap().surface),
             &positioner,
@@ -1657,6 +1761,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
 
         PopupData {
+            mini_overlay,
             popup,
             positioner,
             xdg: XdgSurfaceData {

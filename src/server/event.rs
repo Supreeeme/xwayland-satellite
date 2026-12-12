@@ -65,6 +65,7 @@ pub(crate) enum SurfaceEvents {
     XdgSurface(xdg_surface::Event),
     Toplevel(xdg_toplevel::Event),
     Popup(xdg_popup::Event),
+    MiniLayer(mini_layer::LayerEvent),
     FractionalScale(wp_fractional_scale_v1::Event),
     DecorationEvent(zxdg_toplevel_decoration_v1::Event),
 }
@@ -81,6 +82,7 @@ impl_from!(client::wl_surface::Event, WlSurface);
 impl_from!(xdg_surface::Event, XdgSurface);
 impl_from!(xdg_toplevel::Event, Toplevel);
 impl_from!(xdg_popup::Event, Popup);
+impl_from!(mini_layer::LayerEvent, MiniLayer);
 impl_from!(wp_fractional_scale_v1::Event, FractionalScale);
 impl_from!(zxdg_toplevel_decoration_v1::Event, DecorationEvent);
 
@@ -91,6 +93,7 @@ impl Event for SurfaceEvents {
             SurfaceEvents::XdgSurface(event) => Self::xdg_event(event, target, state),
             SurfaceEvents::Toplevel(event) => Self::toplevel_event(event, target, state),
             SurfaceEvents::Popup(event) => Self::popup_event(event, target, state),
+            SurfaceEvents::MiniLayer(event) => mini_layer::handle_event(event, target, state),
             SurfaceEvents::FractionalScale(event) => match event {
                 wp_fractional_scale_v1::Event::PreferredScale { scale } => {
                     let state = state.deref_mut();
@@ -117,6 +120,7 @@ impl Event for SurfaceEvents {
                             &state.world,
                             state.world.query_one(target).unwrap(),
                         );
+                        state.refresh_mini_input_region(target);
                     }
                 }
                 _ => unreachable!(),
@@ -237,6 +241,7 @@ impl SurfaceEvents {
                             &state.world,
                             state.world.query_one(target).unwrap(),
                         );
+                        state.refresh_mini_input_region(target);
                     } else {
                         let scale = data.get::<&SurfaceScaleFactor>().unwrap();
                         if update_output_scale(
@@ -300,8 +305,13 @@ impl SurfaceEvents {
             let (scale_factor, window, window_data, role) = query.get().unwrap();
 
             let window = *window;
-            let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
-            let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
+            let mini_overlay = role.is_mini_overlay();
+            let position = |value: i32, offset: i32| {
+                let value = if mini_overlay { value } else { value.max(0) };
+                (f64::from(value) * scale_factor.0) as i32 + offset
+            };
+            let x = position(pending.x, window_data.output_offset.x);
+            let y = position(pending.y, window_data.output_offset.y);
             let width = if pending.width > 0 {
                 (pending.width as f64 * scale_factor.0) as u16
             } else {
@@ -345,27 +355,7 @@ impl SurfaceEvents {
             update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
         }
 
-        let (surface, attach, callback) = state
-            .world
-            .query_one_mut::<(
-                &client::wl_surface::WlSurface,
-                Option<&SurfaceAttach>,
-                Option<&WlCallback>,
-            )>(target)
-            .unwrap();
-
-        let mut cmd = CommandBuffer::new();
-
-        if let Some(SurfaceAttach { buffer, x, y }) = attach {
-            surface.attach(buffer.as_ref(), *x, *y);
-            cmd.remove_one::<SurfaceAttach>(target);
-        }
-        if let Some(cb) = callback {
-            surface.frame(&state.qh, cb.clone());
-            cmd.remove_one::<client::wl_callback::WlCallback>(target);
-        }
-        surface.commit();
-        cmd.run_on(&mut state.world);
+        commit_configured_surface(state, target);
     }
 
     fn toplevel_event<C: XConnection>(
@@ -470,6 +460,33 @@ impl SurfaceEvents {
     }
 }
 
+pub(super) fn commit_configured_surface<S: X11Selection>(
+    state: &mut InnerServerState<S>,
+    target: Entity,
+) {
+    let (surface, attach, callback) = state
+        .world
+        .query_one_mut::<(
+            &client::wl_surface::WlSurface,
+            Option<&SurfaceAttach>,
+            Option<&WlCallback>,
+        )>(target)
+        .unwrap();
+
+    let mut cmd = CommandBuffer::new();
+
+    if let Some(SurfaceAttach { buffer, x, y }) = attach {
+        surface.attach(buffer.as_ref(), *x, *y);
+        cmd.remove_one::<SurfaceAttach>(target);
+    }
+    if let Some(cb) = callback {
+        surface.frame(&state.qh, cb.clone());
+        cmd.remove_one::<client::wl_callback::WlCallback>(target);
+    }
+    surface.commit();
+    cmd.run_on(&mut state.world);
+}
+
 pub(super) fn update_surface_viewport(
     world: &World,
     mut surface_query: hecs::QueryOne<(
@@ -488,6 +505,10 @@ pub(super) fn update_surface_viewport(
     let height = (dims.height as f64 / scale_factor.0).ceil() as i32;
     if width > 0 && height > 0 {
         viewport.set_destination(width, height);
+    }
+
+    if let Some(SurfaceRole::MiniLayer(layer)) = &mut role {
+        layer.set_geometry(*dims, window_data.output_offset, scale_factor.0);
     }
 
     let mut toplevel_data = match &mut role {
@@ -564,6 +585,11 @@ impl CurrentSurface {
     }
 }
 pub struct LastClickSerial(pub client::wl_seat::WlSeat, pub u32);
+
+struct MiniDragOrigin {
+    x: i16,
+    y: i16,
+}
 
 impl Event for client::wl_pointer::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
@@ -652,7 +678,8 @@ impl Event for client::wl_pointer::Event {
                 let server = state.world.get::<&WlPointer>(target).unwrap();
                 cmd.insert(target, (*scale,));
 
-                let surface_is_popup = matches!(role, SurfaceRole::Popup(_));
+                let surface_is_popup =
+                    matches!(role, SurfaceRole::Popup(_)) || role.is_mini_overlay();
                 let mut do_enter = || {
                     debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
                     server.enter(serial, surface, surface_x * scale.0, surface_y * scale.0);
@@ -692,6 +719,7 @@ impl Event for client::wl_pointer::Event {
             }
             Self::Leave { serial, surface } => {
                 let _ = state.world.remove_one::<PendingEnter>(target);
+                let _ = state.world.remove_one::<MiniDragOrigin>(target);
                 if !surface.is_alive() {
                     return;
                 }
@@ -725,27 +753,40 @@ impl Event for client::wl_pointer::Event {
                 if !handle_pending_enter(target, state, "motion") {
                     return;
                 }
-                {
-                    let Ok(surface) = state.world.get::<&CurrentSurface>(target) else {
-                        warn!("could not motion on surface: stale surface");
-                        return;
-                    };
-                    if let CurrentSurface::Decoration(parent) = &*surface {
-                        decoration::handle_pointer_motion(state, *parent, surface_x, surface_y);
+                let Ok(surface) = state.world.get::<&CurrentSurface>(target) else {
+                    warn!("could not motion on surface: stale surface");
+                    return;
+                };
+                let entity = match *surface {
+                    CurrentSurface::Decoration(parent) => {
+                        drop(surface);
+                        decoration::handle_pointer_motion(state, parent, surface_x, surface_y);
                         return;
                     }
-                }
-                let (server, scale) = state
+                    CurrentSurface::Xwayland(entity) => entity,
+                };
+                let correction = state
                     .world
-                    .query_one_mut::<(&WlPointer, &SurfaceScaleFactor)>(target)
-                    .unwrap();
-                trace!(
-                    target: "pointer_position",
-                    "pointer motion {} {}",
-                    surface_x * scale.0,
-                    surface_y * scale.0
-                );
-                server.motion(time, surface_x * scale.0, surface_y * scale.0);
+                    .get::<&MiniDragOrigin>(target)
+                    .ok()
+                    .zip(state.world.get::<&WindowData>(entity).ok())
+                    .map(|(origin, window)| {
+                        // Niri's implicit grab keeps the press-time surface origin. Xwayland
+                        // adds the current window position when generating root coordinates.
+                        let dims = window.attrs.dims;
+                        (
+                            f64::from(origin.x) - f64::from(dims.x),
+                            f64::from(origin.y) - f64::from(dims.y),
+                        )
+                    })
+                    .unwrap_or_default();
+
+                let server = state.world.get::<&WlPointer>(target).unwrap();
+                let scale = state.world.get::<&SurfaceScaleFactor>(target).unwrap().0;
+                let x = surface_x * scale + correction.0;
+                let y = surface_y * scale + correction.1;
+                trace!(target: "pointer_position", "pointer motion {x} {y}");
+                server.motion(time, x, y);
             }
             Self::Button {
                 serial,
@@ -782,6 +823,21 @@ impl Event for client::wl_pointer::Event {
                     match current_surface {
                         CurrentSurface::Xwayland(entity) => {
                             cmd.insert(*entity, (LastClickSerial(seat.clone(), serial),));
+                            let mini_overlay = state
+                                .world
+                                .get::<&SurfaceRole>(*entity)
+                                .is_ok_and(|role| role.is_mini_overlay());
+                            if mini_overlay {
+                                let dims =
+                                    state.world.get::<&WindowData>(*entity).unwrap().attrs.dims;
+                                cmd.insert_one(
+                                    target,
+                                    MiniDragOrigin {
+                                        x: dims.x,
+                                        y: dims.y,
+                                    },
+                                );
+                            }
                         }
                         CurrentSurface::Decoration(parent) => {
                             let seat = seat.clone();
@@ -793,6 +849,11 @@ impl Event for client::wl_pointer::Event {
                     }
                 }
 
+                if button == button_codes::LEFT
+                    && button_state == WEnum::Value(client::wl_pointer::ButtonState::Released)
+                {
+                    cmd.remove_one::<MiniDragOrigin>(target);
+                }
                 server.button(serial, time, button, convert_wenum(button_state));
                 drop(query);
                 cmd.run_on(&mut state.world);
@@ -854,10 +915,16 @@ impl Event for client::wl_keyboard::Event {
                 let mut query = surface.data().copied().and_then(|key| {
                     state
                         .world
-                        .query_one::<(&x::Window, &WlSurface, Option<&OnOutput>)>(key)
+                        .query_one::<(
+                            &x::Window,
+                            &WlSurface,
+                            Option<&OnOutput>,
+                            Option<&SurfaceRole>,
+                        )>(key)
                         .ok()
                 });
-                let Some((window, surface, output)) = query.as_mut().and_then(|q| q.get()) else {
+                let Some((window, surface, output, role)) = query.as_mut().and_then(|q| q.get())
+                else {
                     return;
                 };
                 state.last_kb_serial = Some((
@@ -873,7 +940,7 @@ impl Event for client::wl_keyboard::Event {
                 state.to_focus = Some(FocusData {
                     window: *window,
                     output_name,
-                    is_popup: false,
+                    is_popup: role.is_some_and(SurfaceRole::is_mini_overlay),
                     has_take_focus,
                 });
                 keyboard.enter(serial, surface, keys);
