@@ -159,7 +159,8 @@ impl XState {
         connection
             .send_and_check_request(&xcb::randr::SelectInput {
                 window: root,
-                enable: xcb::randr::NotifyMask::RESOURCE_CHANGE,
+                enable: xcb::randr::NotifyMask::RESOURCE_CHANGE
+                    | xcb::randr::NotifyMask::OUTPUT_CHANGE,
             })
             .unwrap();
 
@@ -514,7 +515,10 @@ impl XState {
                 }
                 xcb::Event::X(x::Event::MappingNotify(_)) => {}
                 xcb::Event::RandR(xcb::randr::Event::Notify(e))
-                    if matches!(e.u(), xcb::randr::NotifyData::Rc(_)) =>
+                    if matches!(
+                        e.u(),
+                        xcb::randr::NotifyData::Rc(_) | xcb::randr::NotifyData::Oc(_)
+                    ) =>
                 {
                     server_state.connection.update_outputs(self.root);
                 }
@@ -1289,8 +1293,15 @@ pub enum MoveResizeDirection {
 pub struct RealConnection {
     atoms: Atoms,
     connection: Rc<xcb::Connection>,
-    outputs: HashMap<String, xcb::randr::Output>,
-    primary_output: xcb::randr::Output,
+    outputs: HashMap<String, (xcb::randr::Output, xcb::randr::Crtc)>,
+    primary_output: PrimaryOutput,
+}
+
+pub enum PrimaryOutput {
+    Set(String),
+    Missing(String),
+    Unset,
+    Uninitialized,
 }
 
 impl RealConnection {
@@ -1299,7 +1310,7 @@ impl RealConnection {
             atoms,
             connection,
             outputs: Default::default(),
-            primary_output: Xid::none(),
+            primary_output: PrimaryOutput::Uninitialized,
         }
     }
 
@@ -1325,10 +1336,16 @@ impl RealConnection {
             let name = std::str::from_utf8(reply.name())
                 .unwrap_or_else(|_| panic!("couldn't parse output name: {:?}", reply.name()));
 
-            self.outputs.insert(name.to_string(), output);
+            self.outputs
+                .insert(name.to_string(), (output, reply.crtc()));
         }
 
-        self.primary_output = self
+        debug!("new outputs: {:?}", self.outputs);
+        self.update_primary_output(root, reply.config_timestamp());
+    }
+
+    fn update_primary_output(&mut self, root: x::Window, config_timestamp: xcb::x::Timestamp) {
+        let current_primary = self
             .connection
             .wait_for_reply(
                 self.connection
@@ -1337,10 +1354,65 @@ impl RealConnection {
             .expect("Couldn't get primary output")
             .output();
 
-        debug!(
-            "new outputs: {:?} | primary: {:?}",
-            self.outputs, self.primary_output
-        );
+        if current_primary.is_none() {
+            let mut new_primary = None;
+            match &self.primary_output {
+                PrimaryOutput::Unset => {}
+                PrimaryOutput::Missing(name) => {
+                    new_primary = Some(name.to_string());
+                }
+                PrimaryOutput::Set(name) => {
+                    // if the output still exists, unset was intentional,
+                    // otherwise it was not and should be reinstated when possible
+                    if self.outputs.contains_key(name) {
+                        self.primary_output = PrimaryOutput::Unset;
+                    } else {
+                        self.primary_output = PrimaryOutput::Missing(name.to_string());
+                    }
+                }
+                PrimaryOutput::Uninitialized => {
+                    let mut most_pixels = 0;
+                    for (name, (_, crtc)) in self.outputs.iter() {
+                        let Ok(crtc_reply) = self.connection.wait_for_reply(
+                            self.connection.send_request(&xcb::randr::GetCrtcInfo {
+                                crtc: *crtc,
+                                config_timestamp,
+                            }),
+                        ) else {
+                            continue;
+                        };
+                        let pixels = (crtc_reply.width() as u32) * (crtc_reply.height() as u32);
+                        if pixels > most_pixels {
+                            most_pixels = pixels;
+                            new_primary = Some(name.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(name) = new_primary {
+                if let Some(output) = self.outputs.get(&name) {
+                    if let Err(e) =
+                        self.connection
+                            .send_and_check_request(&xcb::randr::SetOutputPrimary {
+                                window: root,
+                                output: output.0,
+                            })
+                    {
+                        warn!("Couldn't set output {name} as primary: {e:?}");
+                    } else {
+                        debug!("set {name} as primary output");
+                        self.primary_output = PrimaryOutput::Set(name.to_string());
+                    }
+                }
+            }
+        } else if let Some(primary) = self
+            .outputs
+            .iter()
+            .find_map(|(name, (o, _))| (*o == current_primary).then_some(name))
+        {
+            debug!("set {primary} as primary output");
+            self.primary_output = PrimaryOutput::Set(primary.to_string());
+        }
     }
 
     fn root_window(&self) -> x::Window {
@@ -1419,35 +1491,6 @@ impl XConnection for RealConnection {
             data: &[WmState::Normal as u32, 0],
         }) {
             debug!("ChangeProperty failed ({window:?}: {e:?})");
-        }
-
-        if let Some(name) = output_name {
-            let Some(output) = self.outputs.get(&name).copied() else {
-                warn!("Couldn't find output {name}, primary output will be wrong");
-                return;
-            };
-            if output == self.primary_output {
-                debug!("primary output is already {name}");
-                return;
-            }
-
-            if let Err(e) = self
-                .connection
-                .send_and_check_request(&xcb::randr::SetOutputPrimary { window, output })
-            {
-                warn!("Couldn't set output {name} as primary: {e:?}");
-            } else {
-                debug!("set {name} as primary output");
-                self.primary_output = output;
-            }
-        } else {
-            let _ = self
-                .connection
-                .send_and_check_request(&xcb::randr::SetOutputPrimary {
-                    window,
-                    output: Xid::none(),
-                });
-            self.primary_output = Xid::none();
         }
     }
 

@@ -339,9 +339,13 @@ impl Fixture {
     }
 
     fn create_output(&mut self, x: i32, y: i32) -> wayland_server::protocol::wl_output::WlOutput {
-        self.testwl.new_output();
+        self.testwl.new_output(Some(testwl::OutputInitData {
+            pos: testwl::Vec2 { x, y },
+            size: testwl::Vec2 { x: 1000, y: 1000 },
+            name: None,
+        }));
         self.wait_and_dispatch();
-        self.testwl.finalize_output(x, y)
+        self.testwl.take_last_output()
     }
 }
 
@@ -682,14 +686,24 @@ impl Connection {
             match self.await_event() {
                 xcb::Event::RandR(xcb::randr::Event::Notify(e))
                     if matches!(e.u(), xcb::randr::NotifyData::Cc(_)) => {}
+                other => panic!("Didn't get CRTC change event, instead got {other:?}"),
+            }
+        }
+        let event = self.poll_for_event().expect("Failed to poll for event");
+        assert!(event.is_none());
+    }
+
+    #[track_caller]
+    fn await_output_change_events(&mut self, count: u32) {
+        for _ in 1..=count {
+            match self.await_event() {
+                xcb::Event::RandR(xcb::randr::Event::Notify(e))
+                    if matches!(e.u(), xcb::randr::NotifyData::Oc(_)) => {}
                 other => panic!("Didn't get output change event, instead got {other:?}"),
             }
         }
-        assert!(
-            self.poll_for_event()
-                .expect("Failed to poll for event")
-                .is_none()
-        );
+        let event = self.poll_for_event().expect("Failed to poll for event");
+        assert!(event.is_none());
     }
 
     #[track_caller]
@@ -1653,17 +1667,35 @@ fn close_window() {
     assert!(connection.poll_for_event().is_err());
 }
 
-// TODO: figure out if the sleeps in this test can be dealt with...
 #[test]
 fn primary_output() {
+    let outputs = [
+        testwl::OutputInitData {
+            pos: testwl::Vec2 { x: 2560, y: 0 },
+            size: testwl::Vec2 { x: 1920, y: 1080 },
+            name: Some("WL-1".into()),
+        },
+        testwl::OutputInitData {
+            pos: testwl::Vec2 { x: 0, y: 0 },
+            size: testwl::Vec2 { x: 2560, y: 1440 },
+            name: Some("WL-2".into()),
+        },
+    ];
     let mut f = Fixture::new_preset(|testwl| {
-        testwl.new_output(); // WL-1
-        testwl.new_output(); // WL-2
+        for output in outputs.iter() {
+            testwl.new_output(Some(output.clone()));
+        }
     });
     let mut conn = Connection::new(&f.display);
+    conn.send_and_check_request(&xcb::randr::SelectInput {
+        window: conn.root,
+        enable: xcb::randr::NotifyMask::OUTPUT_CHANGE,
+    })
+    .unwrap();
 
     let reply = conn.get_reply(&xcb::randr::GetScreenResources { window: conn.root });
     let config_timestamp = reply.config_timestamp();
+
     let mut it = reply.outputs().iter().copied().map(|output| {
         let reply = conn.get_reply(&xcb::randr::GetOutputInfo {
             output,
@@ -1677,44 +1709,42 @@ fn primary_output() {
             output,
         )
     });
-    let (wl_output1, output1) = it.next().expect("Couldn't find first output");
-    let (wl_output2, output2) = it.next().expect("Couldn't find second output");
+    let (wl_output1, output1) = it.next().expect("Couldn't find WL-1");
+    let (_, output2) = it.next().expect("Couldn't find WL-2");
     assert_eq!(it.collect::<Vec<_>>(), vec![]);
 
-    let window1 = conn.new_window(conn.root, 0, 0, 20, 20, false);
-    let surface1 = f.map_as_toplevel(&mut conn, window1);
-    f.testwl.move_surface_to_output(surface1, &wl_output1);
-    let window2 = conn.new_window(conn.root, 0, 0, 20, 20, false);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let surface2 = f.map_as_toplevel(&mut conn, window2);
-    f.testwl.move_surface_to_output(surface2, &wl_output2);
-    assert_ne!(surface1, surface2);
-    f.wait_and_dispatch();
-
-    f.testwl.focus_toplevel(surface1);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output1);
-
-    f.testwl.focus_toplevel(surface2);
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    // WL-2 has the highest pixel count of monitors at startup, so make it the primary
     let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
     assert_eq!(reply.output(), output2);
 
-    let wl_output3 = f.create_output(24, 46);
-    f.testwl.move_surface_to_output(surface2, &wl_output3);
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    // Simulate an external request to change primary, such as from the xrandr CLI program
+    // This is treated as the new primary for the purposes of restoring primary output
+    conn.send_and_check_request(&xcb::randr::SetOutputPrimary {
+        window: conn.root,
+        output: output1,
+    })
+    .unwrap();
+    conn.await_output_change_events(2);
 
-    let reply = conn.get_reply(&xcb::randr::GetScreenResources { window: conn.root });
-    assert_eq!(reply.outputs().len(), 3);
-    let output3 = reply
-        .outputs()
-        .iter()
-        .copied()
-        .find(|o| ![output1, output2].contains(o))
-        .unwrap();
     let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output3);
+    assert_eq!(reply.output(), output1);
+
+    // If the primary output is removed, no attempt is made to switch to a different output
+    f.testwl.remove_output(wl_output1);
+    conn.await_output_change_events(1);
+    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
+    assert!(reply.output().is_none());
+
+    // But if the output is restored (new Xid but same name), restore primary to it
+    f.testwl.new_output(Some(outputs[0].clone()));
+    f.wait_and_dispatch();
+    conn.await_output_change_events(2);
+    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
+    let reply = conn.get_reply(&xcb::randr::GetOutputInfo {
+        output: reply.output(),
+        config_timestamp,
+    });
+    assert_eq!(std::str::from_utf8(reply.name()).unwrap(), "WL-1");
 }
 
 #[test]
@@ -1993,8 +2023,7 @@ fn mode_resends_logical_size() {
         output.done();
         f.wait_and_dispatch();
 
-        // 1 event each for zero-initializing the CRTC, setting it to the 1000x1000 default, and responding to the `Mode` event
-        connection.await_crtc_change_events(3);
+        connection.await_crtc_change_events(version);
 
         let resources = connection.get_reply(&xcb::randr::GetScreenResources {
             window: connection.root,
@@ -2019,28 +2048,16 @@ fn output_offset_xdg_matches_crtcs() {
     let mut connection = Connection::new(&f.display);
     connection.get_crtc_change_events();
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct OutputInfo {
-        name: String,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    }
     let mut outputs = vec![
-        OutputInfo {
-            name: "WL-1".into(),
-            x: 2560,
-            y: 0,
-            width: 1920,
-            height: 1080,
+        testwl::OutputInitData {
+            pos: testwl::Vec2 { x: 2560, y: 0 },
+            size: testwl::Vec2 { x: 1920, y: 1080 },
+            name: Some("WL-1".into()),
         },
-        OutputInfo {
-            name: "WL-2".into(),
-            x: 0,
-            y: 0,
-            width: 2560,
-            height: 1440,
+        testwl::OutputInitData {
+            pos: testwl::Vec2 { x: 0, y: 0 },
+            size: testwl::Vec2 { x: 2560, y: 1440 },
+            name: Some("WL-2".into()),
         },
     ];
 
@@ -2050,30 +2067,31 @@ fn output_offset_xdg_matches_crtcs() {
     // Xdg output codepath. This leaves only the required wl_output::geometry event sent at global
     // binding to be forwarded to Xwayland.
     for info in outputs.iter() {
-        let out = f.create_output(info.x, info.y);
+        f.testwl.new_output(None);
+        f.wait_and_dispatch();
+        let out = f.testwl.take_last_output();
         out.geometry(
-            info.x,
-            info.y,
+            info.pos.x,
+            info.pos.y,
             16,
             9,
             wl_output::Subpixel::Unknown,
             "satellite".into(),
-            info.name.clone(),
+            info.name.clone().unwrap(),
             wl_output::Transform::Normal,
         );
-        out.mode(wl_output::Mode::Current, info.width, info.height, 60);
-        out.name(info.name.clone());
+        out.mode(wl_output::Mode::Current, info.size.x, info.size.y, 60);
+        out.name(info.name.clone().unwrap());
         out.done();
         let out_xdg = f.testwl.get_xdg_output(&out).unwrap();
-        out_xdg.logical_position(info.x, info.y);
-        out_xdg.logical_size(info.width, info.height);
+        out_xdg.logical_position(info.pos.x, info.pos.y);
+        out_xdg.logical_size(info.size.x, info.size.y);
         out_xdg.done();
         f.testwl.dispatch();
     }
 
-    // 7 events: 2 for each CRTC 0-initialization, 4 for setting each size (2 each for `wl_output`
-    // and `xdg_output, 1 for the output offset adjustment
-    connection.await_crtc_change_events(7);
+    // 5 events: 4 for setting dims (2 for wl_output, 2 for zxdg_output), 1 for the output offset
+    connection.await_crtc_change_events(5);
 
     // If the required wl_output::geometry event on binding is not sent, Xwayland will leave the
     // cathode-ray tube controller (CRTC; a representation of the area to be sent to output(s) in
@@ -2088,17 +2106,24 @@ fn output_offset_xdg_matches_crtcs() {
             config_timestamp: resources.config_timestamp(),
         });
         let name = std::str::from_utf8(output_reply.name()).unwrap();
-        let info_idx = outputs.iter().position(|o| o.name == name).unwrap();
+        let info_idx = outputs
+            .iter()
+            .position(|o| o.name.as_ref().unwrap() == name)
+            .unwrap();
         let crtc_reply = connection.get_reply(&xcb::randr::GetCrtcInfo {
             crtc: output_reply.crtc(),
             config_timestamp: resources.config_timestamp(),
         });
-        let crtc_info = OutputInfo {
-            name: name.into(),
-            x: crtc_reply.x() as _,
-            y: crtc_reply.y() as _,
-            width: crtc_reply.width() as _,
-            height: crtc_reply.height() as _,
+        let crtc_info = testwl::OutputInitData {
+            pos: testwl::Vec2 {
+                x: crtc_reply.x() as _,
+                y: crtc_reply.y() as _,
+            },
+            size: testwl::Vec2 {
+                x: crtc_reply.width() as _,
+                y: crtc_reply.height() as _,
+            },
+            name: Some(name.into()),
         };
         assert_eq!(crtc_info, outputs[info_idx]);
         assert_eq!(crtc_reply.rotation(), xcb::randr::Rotation::ROTATE_0);
@@ -2484,7 +2509,7 @@ fn xsettings_switch_owner() {
 fn rotated_output() {
     let mut f = Fixture::new_preset(|testwl| {
         testwl.enable_xdg_output_manager();
-        testwl.new_output();
+        testwl.new_output(None);
     });
     let mut connection = Connection::new(&f.display);
 
