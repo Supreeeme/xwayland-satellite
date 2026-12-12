@@ -754,7 +754,7 @@ impl XState {
     fn get_wm_hints(&self, window: x::Window) -> XResult<Option<WmHints>> {
         let cookie = self.get_property_cookie(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, 9);
         let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
+            let data: [u32; 9] = reply.value().try_into().unwrap_or([0; 9]);
             let hints = WmHints::from(data);
             trace!("wm hints: {hints:?}");
             hints
@@ -770,9 +770,9 @@ impl XState {
 
     fn get_wm_size_hints(&self, window: x::Window) -> XResult<Option<WmNormalHints>> {
         let cookie =
-            self.get_property_cookie(window, x::ATOM_WM_NORMAL_HINTS, x::ATOM_WM_SIZE_HINTS, 9);
+            self.get_property_cookie(window, x::ATOM_WM_NORMAL_HINTS, x::ATOM_WM_SIZE_HINTS, 18);
         let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
+            let data: [u32; 18] = reply.value().try_into().unwrap_or([0; 18]);
             WmNormalHints::from(data)
         };
 
@@ -787,7 +787,7 @@ impl XState {
             5,
         );
         let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
+            let data: [u32; 5] = reply.value().try_into().unwrap_or([0; 5]);
             motif::Hints::from(data)
         };
 
@@ -999,8 +999,8 @@ pub struct WmNormalHints {
     pub max_size: Option<WinSize>,
 }
 
-impl From<&[u32]> for WmNormalHints {
-    fn from(value: &[u32]) -> Self {
+impl From<[u32; 18]> for WmNormalHints {
+    fn from(value: [u32; 18]) -> Self {
         let mut ret = Self::default();
         let flags = WmSizeHintsFlags::from_bits_truncate(value[0]);
 
@@ -1028,14 +1028,13 @@ pub struct WmHints {
     pub accepts_input: bool,
 }
 
-impl From<&[u32]> for WmHints {
-    fn from(value: &[u32]) -> Self {
+impl From<[u32; 9]> for WmHints {
+    fn from(value: [u32; 9]) -> Self {
         let mut ret = Self::default();
         let flags = WmHintsFlags::from_bits_truncate(value[0]);
 
         if flags.contains(WmHintsFlags::WindowGroup) {
-            let window = x::Window::new(value[8]);
-            ret.window_group = Some(window);
+            ret.window_group = Some(x::Window::new(value[8]));
         }
 
         // if input hint isn't present, set it to true anyways in case the client is misbehaving
@@ -1094,8 +1093,8 @@ mod motif {
         pub(super) decorations: Option<Decorations>,
     }
 
-    impl From<&[u32]> for Hints {
-        fn from(value: &[u32]) -> Self {
+    impl From<[u32; 5]> for Hints {
+        fn from(value: [u32; 5]) -> Self {
             let mut ret = Self::default();
 
             let flags = HintsFlags::from_bits_truncate(value[0]);

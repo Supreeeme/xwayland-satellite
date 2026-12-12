@@ -818,7 +818,9 @@ fn toplevel_flow() {
         window,
         x::ATOM_WM_SIZE_HINTS,
         x::ATOM_WM_NORMAL_HINTS,
-        &[flags, 0, 0, 0, 0, 50, 100, 300, 400],
+        &[
+            flags, 0, 0, 0, 0, 50, 100, 300, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
     );
     connection.set_property(
         window,
@@ -874,7 +876,9 @@ fn toplevel_flow() {
         window,
         x::ATOM_WM_SIZE_HINTS,
         x::ATOM_WM_NORMAL_HINTS,
-        &[flags, 1, 2, 3, 4, 25, 50, 150, 200],
+        &[
+            flags, 1, 2, 3, 4, 25, 50, 150, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
     );
     f.wait_and_dispatch();
     let data = f.testwl.get_surface_data(surface).unwrap();
@@ -2156,6 +2160,60 @@ fn xdg_decorations() {
             .and_then(|(_, decoration)| *decoration),
         Some(zxdg_toplevel_decoration_v1::Mode::ServerSide)
     );
+}
+
+#[test]
+fn empty_and_truncated_wm_hints() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.set_property::<u32>(
+        window,
+        connection.atoms.motif_wm_hints,
+        connection.atoms.motif_wm_hints,
+        &[],
+    );
+    connection.set_property::<u32>(window, x::ATOM_WM_SIZE_HINTS, x::ATOM_WM_NORMAL_HINTS, &[]);
+    connection.set_property::<u32>(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, &[]);
+
+    let surface = f.map_as_toplevel(&mut connection, window);
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert_eq!(
+        data.toplevel()
+            .decoration
+            .as_ref()
+            .and_then(|(_, decoration)| *decoration),
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide)
+    );
+    assert_eq!(data.toplevel().min_size, None);
+    assert_eq!(data.toplevel().max_size, None);
+
+    connection.set_property(
+        window,
+        connection.atoms.motif_wm_hints,
+        connection.atoms.motif_wm_hints,
+        &[3u32],
+    );
+    connection.set_property(
+        window,
+        x::ATOM_WM_SIZE_HINTS,
+        x::ATOM_WM_NORMAL_HINTS,
+        &[48u32],
+    );
+    connection.set_property(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, &[65u32]);
+    f.wait_and_dispatch();
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert_eq!(
+        data.toplevel()
+            .decoration
+            .as_ref()
+            .and_then(|(_, decoration)| *decoration),
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide)
+    );
+    assert_eq!(data.toplevel().min_size, None);
+    assert_eq!(data.toplevel().max_size, None);
 }
 
 #[test]
