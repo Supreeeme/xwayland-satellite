@@ -1482,11 +1482,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         let toplevel = xdg.get_toplevel(&self.qh, entity);
         if let Some(hints) = &window.attrs.size_hints {
+            // The hints are in X11 pixels and the toplevel's limits are logical,
+            // as in event::update_size_hints.
+            let scale = self.world.get::<&SurfaceScaleFactor>(entity).unwrap().0;
             if let Some(min) = &hints.min_size {
-                toplevel.set_min_size(min.width, min.height);
+                toplevel.set_min_size(
+                    (min.width as f64 / scale) as i32,
+                    (min.height as f64 / scale) as i32,
+                );
             }
             if let Some(max) = &hints.max_size {
-                toplevel.set_max_size(max.width, max.height);
+                toplevel.set_max_size(
+                    (max.width as f64 / scale) as i32,
+                    (max.height as f64 / scale) as i32,
+                );
             }
         }
         // Application splash windows are usually startup displays, so reporting their dimensions

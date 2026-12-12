@@ -2616,6 +2616,53 @@ fn fractional_scale_small_popup() {
 }
 
 #[test]
+fn new_toplevel_size_limits_scaled() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let (_, output) = f.new_output(0, 0);
+    output.scale(2);
+    output.done();
+    f.run();
+    f.run();
+
+    let window = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    let data = WindowData {
+        mapped: true,
+        dims: WindowDims {
+            width: 100,
+            height: 100,
+            ..Default::default()
+        },
+        fullscreen: false,
+    };
+    f.new_window(window, false, data);
+    f.satellite.set_size_hints(
+        window,
+        super::WmNormalHints {
+            min_size: Some(WinSize {
+                width: 100,
+                height: 100,
+            }),
+            max_size: Some(WinSize {
+                width: 100,
+                height: 100,
+            }),
+        },
+    );
+
+    f.map_window(&comp, window, &surface.obj, &buffer);
+    f.run();
+
+    // Before any configure: these are the limits the toplevel was created with.
+    let id = f.check_new_surface();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    let toplevel = data.toplevel();
+    assert_eq!(toplevel.min_size, Some(testwl::Vec2 { x: 50, y: 50 }));
+    assert_eq!(toplevel.max_size, Some(testwl::Vec2 { x: 50, y: 50 }));
+}
+
+#[test]
 fn toplevel_size_limits_scaled() {
     let (mut f, comp) = TestFixture::new_with_compositor();
 
