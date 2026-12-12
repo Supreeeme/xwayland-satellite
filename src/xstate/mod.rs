@@ -754,7 +754,7 @@ impl XState {
     fn get_wm_hints(&self, window: x::Window) -> XResult<Option<WmHints>> {
         let cookie = self.get_property_cookie(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, 9);
         let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
+            let data: [u32; 9] = reply.value().try_into().unwrap_or([0; 9]);
             let hints = WmHints::from(data);
             trace!("wm hints: {hints:?}");
             hints
@@ -770,9 +770,9 @@ impl XState {
 
     fn get_wm_size_hints(&self, window: x::Window) -> XResult<Option<WmNormalHints>> {
         let cookie =
-            self.get_property_cookie(window, x::ATOM_WM_NORMAL_HINTS, x::ATOM_WM_SIZE_HINTS, 9);
+            self.get_property_cookie(window, x::ATOM_WM_NORMAL_HINTS, x::ATOM_WM_SIZE_HINTS, 18);
         let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
+            let data: [u32; 18] = reply.value().try_into().unwrap_or([0; 18]);
             WmNormalHints::from(data)
         };
 
@@ -787,7 +787,7 @@ impl XState {
             5,
         );
         let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
+            let data: [u32; 5] = reply.value().try_into().unwrap_or([0; 5]);
             motif::Hints::from(data)
         };
 
@@ -995,19 +995,19 @@ pub struct WmNormalHints {
     pub max_size: Option<WinSize>,
 }
 
-impl From<&[u32]> for WmNormalHints {
-    fn from(value: &[u32]) -> Self {
+impl From<[u32; 18]> for WmNormalHints {
+    fn from(value: [u32; 18]) -> Self {
         let mut ret = Self::default();
-        let flags = WmSizeHintsFlags::from_bits_truncate(value.first().copied().unwrap_or(0));
+        let flags = WmSizeHintsFlags::from_bits_truncate(value[0]);
 
-        if flags.contains(WmSizeHintsFlags::ProgramMinSize) && value.len() > 6 {
+        if flags.contains(WmSizeHintsFlags::ProgramMinSize) {
             ret.min_size = Some(WinSize {
                 width: value[5] as _,
                 height: value[6] as _,
             });
         }
 
-        if flags.contains(WmSizeHintsFlags::ProgramMaxSize) && value.len() > 8 {
+        if flags.contains(WmSizeHintsFlags::ProgramMaxSize) {
             ret.max_size = Some(WinSize {
                 width: value[7] as _,
                 height: value[8] as _,
@@ -1024,21 +1024,18 @@ pub struct WmHints {
     pub accepts_input: bool,
 }
 
-impl From<&[u32]> for WmHints {
-    fn from(value: &[u32]) -> Self {
+impl From<[u32; 9]> for WmHints {
+    fn from(value: [u32; 9]) -> Self {
         let mut ret = Self::default();
-        let flags = WmHintsFlags::from_bits_truncate(value.first().copied().unwrap_or(0));
+        let flags = WmHintsFlags::from_bits_truncate(value[0]);
 
-        if let Some(&window) = value
-            .get(8)
-            .filter(|_| flags.contains(WmHintsFlags::WindowGroup))
-        {
-            ret.window_group = Some(x::Window::new(window));
+        if flags.contains(WmHintsFlags::WindowGroup) {
+            ret.window_group = Some(x::Window::new(value[8]));
         }
 
         // if input hint isn't present, set it to true anyways in case the client is misbehaving
         ret.accepts_input = true;
-        if flags.contains(WmHintsFlags::Input) && value.get(1).copied() == Some(0) {
+        if flags.contains(WmHintsFlags::Input) && value[1] == 0 {
             ret.accepts_input = false;
         }
 
@@ -1092,23 +1089,17 @@ mod motif {
         pub(super) decorations: Option<Decorations>,
     }
 
-    impl From<&[u32]> for Hints {
-        fn from(value: &[u32]) -> Self {
+    impl From<[u32; 5]> for Hints {
+        fn from(value: [u32; 5]) -> Self {
             let mut ret = Self::default();
 
-            let flags = HintsFlags::from_bits_truncate(value.first().copied().unwrap_or(0));
+            let flags = HintsFlags::from_bits_truncate(value[0]);
 
-            if let Some(&functions) = value
-                .get(1)
-                .filter(|_| flags.contains(HintsFlags::Functions))
-            {
-                ret.functions = Some(Functions::from_bits_truncate(functions));
+            if flags.contains(HintsFlags::Functions) {
+                ret.functions = Some(Functions::from_bits_truncate(value[1]));
             }
-            if let Some(&decorations) = value
-                .get(2)
-                .filter(|_| flags.contains(HintsFlags::Decorations))
-            {
-                ret.decorations = Some(Decorations::from_bits_truncate(decorations));
+            if flags.contains(HintsFlags::Decorations) {
+                ret.decorations = Some(Decorations::from_bits_truncate(value[2]));
             }
 
             ret

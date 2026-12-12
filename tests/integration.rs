@@ -807,7 +807,9 @@ fn toplevel_flow() {
         window,
         x::ATOM_WM_SIZE_HINTS,
         x::ATOM_WM_NORMAL_HINTS,
-        &[flags, 0, 0, 0, 0, 50, 100, 300, 400],
+        &[
+            flags, 0, 0, 0, 0, 50, 100, 300, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
     );
     connection.set_property(
         window,
@@ -863,7 +865,9 @@ fn toplevel_flow() {
         window,
         x::ATOM_WM_SIZE_HINTS,
         x::ATOM_WM_NORMAL_HINTS,
-        &[flags, 1, 2, 3, 4, 25, 50, 150, 200],
+        &[
+            flags, 1, 2, 3, 4, 25, 50, 150, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
     );
     f.wait_and_dispatch();
     let data = f.testwl.get_surface_data(surface).unwrap();
