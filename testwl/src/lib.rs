@@ -79,6 +79,7 @@ use wayland_server::{
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
         wl_pointer::{self, WlPointer},
+        wl_region::WlRegion,
         wl_seat::{self, WlSeat},
         wl_shm::WlShm,
         wl_shm_pool::WlShmPool,
@@ -108,6 +109,7 @@ pub struct Viewport {
 pub struct SurfaceData {
     pub surface: WlSurface,
     pub buffer: Option<WlBuffer>,
+    pub commits: usize,
     pub last_damage: Option<BufferDamage>,
     pub role: Option<SurfaceRole>,
     pub last_enter_serial: Option<u32>,
@@ -115,6 +117,50 @@ pub struct SurfaceData {
     pub viewport: Option<Viewport>,
     pub moving: bool,
     pub resizing: Option<xdg_toplevel::ResizeEdge>,
+    pub input_region: Option<RegionRects>,
+    pending_input_region: Option<Option<RegionRects>>,
+}
+
+type RegionRects = Vec<(i32, i32, i32, i32)>;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RegionState {
+    rects: RegionRects,
+}
+
+impl RegionState {
+    fn snapshot(region: Option<WlRegion>) -> Option<RegionRects> {
+        region.map(|r| {
+            let data = r.data::<Arc<Mutex<RegionState>>>().unwrap();
+            data.lock().unwrap().rects.clone()
+        })
+    }
+
+    fn subtract(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        for (l, t, w, h) in std::mem::take(&mut self.rects) {
+            let r = l + w;
+            let b = t + h;
+            let x1 = l.max(x);
+            let y1 = t.max(y);
+            let x2 = r.min(x + width);
+            let y2 = b.min(y + height);
+            if x1 >= x2 || y1 >= y2 {
+                self.rects.push((l, t, w, h));
+                continue;
+            }
+            // Keep the strips outside the intersection.
+            for rect in [
+                (l, t, w, y1 - t),
+                (l, y2, w, b - y2),
+                (l, y1, x1 - l, y2 - y1),
+                (x2, y1, r - x2, y2 - y1),
+            ] {
+                if rect.2 > 0 && rect.3 > 0 {
+                    self.rects.push(rect);
+                }
+            }
+        }
+    }
 }
 
 impl SurfaceData {
@@ -220,6 +266,11 @@ impl From<&WlSurface> for SurfaceId {
         Self(value.id().protocol_id())
     }
 }
+impl From<&SurfaceId> for SurfaceId {
+    fn from(value: &SurfaceId) -> Self {
+        *value
+    }
+}
 
 #[derive(Hash, Clone, Copy, Eq, PartialEq)]
 struct PositionerId(u32);
@@ -268,6 +319,7 @@ struct State {
     last_output: Option<WlOutput>,
     last_output_global: Option<GlobalId>,
     output_counter: u32,
+    defer_output_name: bool,
     callbacks: Vec<WlCallback>,
     seat: Option<WlSeat>,
     pointer: Option<PointerState>,
@@ -300,6 +352,7 @@ impl Default for State {
             last_output: None,
             last_output_global: None,
             output_counter: 0,
+            defer_output_name: false,
             callbacks: Vec::new(),
             seat: None,
             pointer: None,
@@ -377,13 +430,14 @@ impl State {
     }
 
     #[track_caller]
-    fn configure_popup(&mut self, surface_id: SurfaceId) {
+    fn configure_popup(&mut self, surface_id: SurfaceId, adjusted: Option<Vec2>) {
         let surface = self.surfaces.get_mut(&surface_id).unwrap();
         let Some(SurfaceRole::Popup(p)) = &mut surface.role else {
             panic!("Surface does not have popup role: {:?}", surface.role);
         };
         let PositionerState { size, offset, .. } = &p.positioner_state;
         let size = size.unwrap();
+        let offset = adjusted.as_ref().unwrap_or(offset);
         p.popup.configure(offset.x, offset.y, size.x, size.y);
         p.xdg.configure(self.configure_serial);
         self.configure_serial += 1;
@@ -640,7 +694,13 @@ impl Server {
 
     #[track_caller]
     pub fn configure_popup(&mut self, surface_id: SurfaceId) {
-        self.state.configure_popup(surface_id);
+        self.state.configure_popup(surface_id, None);
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn configure_popup_at(&mut self, surface_id: SurfaceId, offset: Vec2) {
+        self.state.configure_popup(surface_id, Some(offset));
         self.display.flush_clients().unwrap();
     }
 
@@ -861,6 +921,10 @@ impl Server {
         pointer.pointer.enter(24, &data.surface, x, y);
         pointer.pointer.frame();
         self.display.flush_clients().unwrap();
+    }
+
+    pub fn defer_next_output_name(&mut self) {
+        self.state.defer_output_name = true;
     }
 
     pub fn new_output(&mut self) {
@@ -1102,7 +1166,10 @@ impl Dispatch<ZxdgOutputV1, WlOutput> for State {
     ) {
         match request {
             zxdg_output_v1::Request::Destroy => {
-                state.outputs.get_mut(output).unwrap().xdg = None;
+                // The client may release xdg_output after global removal.
+                if let Some(output) = state.outputs.get_mut(output) {
+                    output.xdg = None;
+                }
             }
             other => todo!("unhandled request: {other:?}"),
         }
@@ -1121,7 +1188,9 @@ impl GlobalDispatch<WlOutput, ()> for State {
         let output = data_init.init(resource, ());
         state.output_counter += 1;
         let name = format!("WL-{}", state.output_counter);
-        output.name(name.clone());
+        if !std::mem::take(&mut state.defer_output_name) {
+            output.name(name.clone());
+        }
         output.done();
         state.outputs.insert(
             output.clone(),
@@ -1140,12 +1209,12 @@ impl Dispatch<WlOutput, ()> for State {
         _: &mut Self,
         _: &Client,
         _: &WlOutput,
-        _: <WlOutput as Resource>::Request,
+        request: <WlOutput as Resource>::Request,
         _: &(),
         _: &DisplayHandle,
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
-        unreachable!();
+        assert!(matches!(request, wl_output::Request::Release));
     }
 }
 
@@ -1499,7 +1568,7 @@ impl Dispatch<XdgPopup, SurfaceId> for State {
                     &state.positioners[&PositionerId(positioner.id().protocol_id())];
                 p.positioner_state = positioner_data.clone();
                 p.popup.repositioned(token);
-                state.configure_popup(*surface_id);
+                state.configure_popup(*surface_id, None);
             }
             other => todo!("unhandled request {other:?}"),
         }
@@ -1550,7 +1619,9 @@ impl Dispatch<XdgToplevel, SurfaceId> for State {
                 let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
                     unreachable!();
                 };
-                toplevel.states.push(xdg_toplevel::State::Fullscreen);
+                if !toplevel.states.contains(&xdg_toplevel::State::Fullscreen) {
+                    toplevel.states.push(xdg_toplevel::State::Fullscreen);
+                }
                 let states = toplevel.states.clone();
                 state.configure_toplevel(*surface_id, 100, 100, states);
             }
@@ -1564,6 +1635,34 @@ impl Dispatch<XdgToplevel, SurfaceId> for State {
                     .iter()
                     .copied()
                     .position(|p| p == xdg_toplevel::State::Fullscreen)
+                else {
+                    return;
+                };
+                toplevel.states.swap_remove(pos);
+                let states = toplevel.states.clone();
+                state.configure_toplevel(*surface_id, 100, 100, states);
+            }
+            xdg_toplevel::Request::SetMaximized => {
+                let data = state.surfaces.get_mut(surface_id).unwrap();
+                let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
+                    unreachable!();
+                };
+                if !toplevel.states.contains(&xdg_toplevel::State::Maximized) {
+                    toplevel.states.push(xdg_toplevel::State::Maximized);
+                }
+                let states = toplevel.states.clone();
+                state.configure_toplevel(*surface_id, 100, 100, states);
+            }
+            xdg_toplevel::Request::UnsetMaximized => {
+                let data = state.surfaces.get_mut(surface_id).unwrap();
+                let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
+                    unreachable!();
+                };
+                let Some(pos) = toplevel
+                    .states
+                    .iter()
+                    .copied()
+                    .position(|p| p == xdg_toplevel::State::Maximized)
                 else {
                     return;
                 };
@@ -1934,6 +2033,7 @@ impl Dispatch<WlCompositor, ()> for State {
                     SurfaceData {
                         surface,
                         buffer: None,
+                        commits: 0,
                         last_damage: None,
                         role: None,
                         last_enter_serial: None,
@@ -1941,10 +2041,15 @@ impl Dispatch<WlCompositor, ()> for State {
                         viewport: None,
                         moving: false,
                         resizing: None,
+                        input_region: None,
+                        pending_input_region: None,
                     },
                 );
                 state.last_surface_id = Some(SurfaceId(id));
                 state.created_surfaces.push(SurfaceId(id));
+            }
+            proto::wl_compositor::Request::CreateRegion { id } => {
+                data_init.init(id, Arc::new(Mutex::new(RegionState::default())));
             }
             _ => unreachable!(),
         }
@@ -2021,7 +2126,12 @@ impl Dispatch<WlSurface, ()> for State {
                     height,
                 });
             }
-            Commit => {}
+            Commit => {
+                data.commits += 1;
+                if let Some(region) = data.pending_input_region.take() {
+                    data.input_region = region;
+                }
+            }
             Destroy => {
                 let id = SurfaceId(resource.id().protocol_id());
                 if let Some(kb) = state
@@ -2034,9 +2144,44 @@ impl Dispatch<WlSurface, ()> for State {
                 }
                 state.surfaces.remove(&id);
             }
-            SetInputRegion { .. } => {}
+            SetInputRegion { region } => {
+                data.pending_input_region = Some(RegionState::snapshot(region));
+            }
             SetBufferScale { .. } => {}
             other => todo!("unhandled request {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<WlRegion, Arc<Mutex<RegionState>>> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlRegion,
+        request: <WlRegion as Resource>::Request,
+        data: &Arc<Mutex<RegionState>>,
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            proto::wl_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.lock().unwrap().rects.push((x, y, width, height));
+            }
+            proto::wl_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.lock().unwrap().subtract(x, y, width, height);
+            }
+            proto::wl_region::Request::Destroy => {}
+            _ => {}
         }
     }
 }

@@ -341,6 +341,15 @@ impl XState {
             };
         }
 
+        // Xwayland can report a temporary RandR name until it reads wl_output.name.
+        if let Some(PendingPrimary::Window(window)) = server_state.connection.pending_primary
+            && let Some(name) = server_state.window_output_name(window)
+        {
+            let connection = &mut server_state.connection;
+            connection.pending_primary = Some(PendingPrimary::Output(name));
+            connection.update_outputs(self.root);
+        }
+
         let mut handled = false;
         let mut ignored_windows = Vec::new();
         while let Some(event) = self.connection.poll_for_event().unwrap() {
@@ -1286,11 +1295,17 @@ pub enum MoveResizeDirection {
     Cancel,
 }
 
+enum PendingPrimary {
+    Window(x::Window),
+    Output(String),
+}
+
 pub struct RealConnection {
     atoms: Atoms,
     connection: Rc<xcb::Connection>,
     outputs: HashMap<String, xcb::randr::Output>,
     primary_output: xcb::randr::Output,
+    pending_primary: Option<PendingPrimary>,
 }
 
 impl RealConnection {
@@ -1300,6 +1315,25 @@ impl RealConnection {
             connection,
             outputs: Default::default(),
             primary_output: Xid::none(),
+            pending_primary: None,
+        }
+    }
+
+    fn set_primary_output(&mut self, output: xcb::randr::Output) {
+        if output == self.primary_output {
+            return;
+        }
+        // RandR requires a valid window even when focus is cleared.
+        if let Err(error) = self
+            .connection
+            .send_and_check_request(&xcb::randr::SetOutputPrimary {
+                window: self.root_window(),
+                output,
+            })
+        {
+            warn!("Could not set primary output to {output:?}: {error}");
+        } else {
+            self.primary_output = output;
         }
     }
 
@@ -1314,18 +1348,20 @@ impl RealConnection {
             .expect("Couldn't grab screen resources");
 
         for output in reply.outputs().iter().copied() {
-            let reply = self
-                .connection
-                .wait_for_reply(self.connection.send_request(&xcb::randr::GetOutputInfo {
+            // An output may disappear between GetScreenResources and GetOutputInfo.
+            let Ok(reply) = self.connection.wait_for_reply(self.connection.send_request(
+                &xcb::randr::GetOutputInfo {
                     output,
                     config_timestamp: reply.config_timestamp(),
-                }))
-                .expect("Couldn't get output info");
-
-            let name = std::str::from_utf8(reply.name())
-                .unwrap_or_else(|_| panic!("couldn't parse output name: {:?}", reply.name()));
-
-            self.outputs.insert(name.to_string(), output);
+                },
+            )) else {
+                continue;
+            };
+            if reply.status() == xcb::randr::SetConfig::Success
+                && let Ok(name) = std::str::from_utf8(reply.name())
+            {
+                self.outputs.insert(name.to_string(), output);
+            }
         }
 
         self.primary_output = self
@@ -1341,6 +1377,12 @@ impl RealConnection {
             "new outputs: {:?} | primary: {:?}",
             self.outputs, self.primary_output
         );
+        if let Some(PendingPrimary::Output(name)) = &self.pending_primary
+            && let Some(output) = self.outputs.get(name).copied()
+        {
+            self.pending_primary = None;
+            self.set_primary_output(output);
+        }
     }
 
     fn root_window(&self) -> x::Window {
@@ -1421,33 +1463,16 @@ impl XConnection for RealConnection {
             debug!("ChangeProperty failed ({window:?}: {e:?})");
         }
 
-        if let Some(name) = output_name {
-            let Some(output) = self.outputs.get(&name).copied() else {
-                warn!("Couldn't find output {name}, primary output will be wrong");
-                return;
-            };
-            if output == self.primary_output {
-                debug!("primary output is already {name}");
-                return;
-            }
-
-            if let Err(e) = self
-                .connection
-                .send_and_check_request(&xcb::randr::SetOutputPrimary { window, output })
-            {
-                warn!("Couldn't set output {name} as primary: {e:?}");
-            } else {
-                debug!("set {name} as primary output");
-                self.primary_output = output;
-            }
+        self.pending_primary = None;
+        if let Some(output) = output_name.as_ref().and_then(|name| self.outputs.get(name)) {
+            self.set_primary_output(*output);
         } else {
-            let _ = self
-                .connection
-                .send_and_check_request(&xcb::randr::SetOutputPrimary {
-                    window,
-                    output: Xid::none(),
-                });
-            self.primary_output = Xid::none();
+            if window != x::WINDOW_NONE {
+                self.pending_primary = Some(PendingPrimary::Window(window));
+            }
+            if output_name.is_none() {
+                self.set_primary_output(Xid::none());
+            }
         }
     }
 
