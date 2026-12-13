@@ -1351,7 +1351,8 @@ fn copy_from_wayland() {
         long_length: 10,
     });
     let targets: &[x::Atom] = reply.value();
-    assert_eq!(targets.len(), 2);
+    assert_eq!(targets.len(), 3);
+    assert!(targets.contains(&connection.atoms.targets));
 
     for testwl::PasteData { mime_type, data } in offer {
         let atom = connection
@@ -1399,6 +1400,17 @@ fn copy_from_wayland() {
 
 #[test]
 fn incr_copy_from_wayland() {
+    check_incr_owner_change(false, false);
+}
+#[test]
+fn selection_clear_while_reading_wayland_offer() {
+    check_incr_owner_change(true, false);
+}
+#[test]
+fn selection_clear_during_incr() {
+    check_incr_owner_change(false, true);
+}
+fn check_incr_owner_change(before_read: bool, after_notify: bool) {
     const BYTES: usize = 3000;
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
@@ -1450,7 +1462,8 @@ fn incr_copy_from_wayland() {
         long_length: 10,
     });
     let targets: &[x::Atom] = reply.value();
-    assert_eq!(targets.len(), 1);
+    assert_eq!(targets.len(), 2);
+    assert!(targets.contains(&connection.atoms.targets));
 
     let offer_data = offer.pop().unwrap();
     let (mime_type, data) = (offer_data.mime_type, offer_data.data);
@@ -1463,6 +1476,7 @@ fn incr_copy_from_wayland() {
     assert_ne!(atom, x::ATOM_NONE);
     assert!(targets.contains(&atom));
 
+    let delayed = before_read.then(|| f.testwl.hold_next_clipboard_pipe());
     connection
         .send_and_check_request(&x::ConvertSelection {
             requestor: window,
@@ -1473,6 +1487,17 @@ fn incr_copy_from_wayland() {
         })
         .unwrap();
 
+    let change_owner = |connection: &mut Connection| {
+        connection.set_selection_owner(window, connection.atoms.clipboard);
+        let request = connection.await_selection_request();
+        assert_eq!(request.target(), connection.atoms.targets);
+    };
+    if let Some(delayed) = delayed {
+        f.wait_and_dispatch();
+        let pipe = delayed.try_recv().unwrap();
+        change_owner(&mut connection);
+        std::io::PipeWriter::from(pipe).write_all(&data).unwrap();
+    }
     f.wait_and_dispatch();
     let request = connection.await_selection_notify();
     assert_eq!(request.requestor(), window);
@@ -1480,6 +1505,9 @@ fn incr_copy_from_wayland() {
     assert_eq!(request.target(), atom);
     assert_eq!(request.property(), dest1_atom);
 
+    if after_notify {
+        change_owner(&mut connection);
+    }
     connection.get_property_change_events(window);
     let reply = connection.get_reply(&x::GetProperty {
         delete: true,
@@ -1497,7 +1525,7 @@ fn incr_copy_from_wayland() {
     assert_eq!(delete_property.state(), x::Property::Delete);
     assert_eq!(delete_property.atom(), dest1_atom);
 
-    for (idx, chunk) in data.chunks(500).chain([]).enumerate() {
+    for (idx, chunk) in data.chunks(500).chain(std::iter::once(&[][..])).enumerate() {
         let new_property = connection.await_property_notify();
         assert_eq!(new_property.state(), x::Property::NewValue, "chunk {idx}");
         assert_eq!(new_property.atom(), dest1_atom, "chunk {idx}");
@@ -2604,4 +2632,695 @@ fn focus_data_unmapped_window() {
     conn.map_window(win2);
     f.wait_and_dispatch();
     assert!(conn.is_alive());
+}
+
+#[test]
+fn oversized_clipboard_transfer() {
+    check_rejected_wayland_clipboard(vec![b'a'; 17 * 1024 * 1024], false);
+}
+
+#[test]
+fn stalled_wayland_clipboard_transfer_times_out() {
+    check_rejected_wayland_clipboard(b"unread payload".to_vec(), true);
+}
+
+fn check_rejected_wayland_clipboard(data: Vec<u8>, stall: bool) {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.get_selection_owner_change_events(true, window);
+    f.map_as_toplevel(&mut connection, window);
+    let offer = vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data,
+    }];
+
+    f.testwl.create_data_offer(offer);
+    connection.await_selection_owner_change();
+    connection.verify_clipboard_owner(connection.wm_window);
+    connection.get_selection_owner_change_events(false, window);
+
+    let dest1_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"dest_oversized",
+            only_if_exists: false,
+        })
+        .atom();
+
+    let text_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"text/plain",
+            only_if_exists: false,
+        })
+        .atom();
+
+    let delayed = stall.then(|| f.testwl.hold_next_clipboard_pipe());
+    connection
+        .send_and_check_request(&x::ConvertSelection {
+            requestor: window,
+            selection: connection.atoms.clipboard,
+            target: text_atom,
+            property: dest1_atom,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
+
+    f.wait_and_dispatch();
+    let _held_pipe = delayed.map(|receiver| {
+        let pipe = receiver
+            .try_recv()
+            .expect("satellite must request the offered MIME");
+        // Progress should restart the idle timeout, even before EOF.
+        let mut pipe = std::io::PipeWriter::from(pipe);
+        assert_eq!(
+            poll(
+                &mut [connection.pollfd.clone()],
+                Some(&timespec_from_millis(700))
+            )
+            .unwrap(),
+            0
+        );
+        pipe.write_all(b"partial").unwrap();
+        let last_write = Instant::now();
+        let timeout = timespec_from_millis(4000);
+        assert!(
+            poll(&mut [connection.pollfd.clone()], Some(&timeout)).unwrap() > 0,
+            "satellite did not reject the stalled transfer"
+        );
+        assert!(
+            last_write.elapsed() >= Duration::from_millis(1800),
+            "satellite rejected the transfer before its two-second timeout"
+        );
+        pipe
+    });
+    let request = connection.await_selection_notify();
+    assert_eq!(request.requestor(), window);
+    assert_eq!(request.selection(), connection.atoms.clipboard);
+    assert_eq!(request.target(), text_atom);
+    assert_eq!(request.property(), x::ATOM_NONE);
+}
+
+#[test]
+fn reusing_a_pending_clipboard_property_refuses_the_older_request() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.get_selection_owner_change_events(true, window);
+    f.map_as_toplevel(&mut connection, window);
+    let offer = vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data: b"superseded test payload".to_vec(),
+    }];
+
+    f.testwl.create_data_offer(offer);
+    connection.await_selection_owner_change();
+    connection.verify_clipboard_owner(connection.wm_window);
+    connection.get_selection_owner_change_events(false, window);
+
+    let dest1_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"dest_superseded",
+            only_if_exists: false,
+        })
+        .atom();
+
+    let text_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"text/plain",
+            only_if_exists: false,
+        })
+        .atom();
+
+    for _ in 0..2 {
+        connection
+            .send_and_check_request(&x::ConvertSelection {
+                requestor: window,
+                selection: connection.atoms.clipboard,
+                target: text_atom,
+                property: dest1_atom,
+                time: x::CURRENT_TIME,
+            })
+            .unwrap();
+    }
+
+    f.wait_and_dispatch();
+
+    let first = connection.await_selection_notify();
+    assert_eq!(first.requestor(), window);
+    assert_eq!(first.selection(), connection.atoms.clipboard);
+    assert_eq!(first.property(), x::ATOM_NONE);
+
+    let second = connection.await_selection_notify();
+    assert_eq!(second.requestor(), window);
+    assert_eq!(second.selection(), connection.atoms.clipboard);
+    assert_eq!(second.property(), dest1_atom);
+
+    let val: Vec<u8> = connection
+        .get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property: dest1_atom,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 20,
+        })
+        .value()
+        .to_vec();
+    assert_eq!(val, b"superseded test payload");
+}
+
+#[test]
+fn obsolete_client_property_none() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.get_selection_owner_change_events(true, window);
+    f.map_as_toplevel(&mut connection, window);
+    let offer = vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data: b"obsolete client data".to_vec(),
+    }];
+
+    f.testwl.create_data_offer(offer);
+    connection.await_selection_owner_change();
+    connection.verify_clipboard_owner(connection.wm_window);
+    connection.get_selection_owner_change_events(false, window);
+
+    let text_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"text/plain",
+            only_if_exists: false,
+        })
+        .atom();
+
+    connection
+        .send_and_check_request(&x::ConvertSelection {
+            requestor: window,
+            selection: connection.atoms.clipboard,
+            target: text_atom,
+            property: x::ATOM_NONE,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
+
+    f.wait_and_dispatch();
+    let request = connection.await_selection_notify();
+    assert_eq!(request.requestor(), window);
+    assert_eq!(request.selection(), connection.atoms.clipboard);
+    assert_eq!(request.target(), text_atom);
+    assert_eq!(request.property(), text_atom);
+
+    let val: Vec<u8> = connection
+        .get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property: text_atom,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 10,
+        })
+        .value()
+        .to_vec();
+    assert_eq!(val, b"obsolete client data");
+}
+
+#[test]
+fn clipboard_notifies_matching_requests_in_request_order() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    f.map_as_toplevel(&mut connection, window);
+    connection.get_selection_owner_change_events(true, window);
+    f.testwl.create_data_offer(vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data: b"second".to_vec(),
+    }]);
+    let time = connection.await_selection_owner_change().timestamp();
+    connection.get_selection_owner_change_events(false, window);
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                name,
+                only_if_exists: false,
+            })
+            .atom()
+    };
+    let target = intern(b"text/plain");
+    let first = intern(b"first_clipboard_reply");
+    let second = intern(b"second_clipboard_reply");
+    let request = |property| {
+        connection
+            .send_and_check_request(&x::ConvertSelection {
+                requestor: window,
+                selection: connection.atoms.clipboard,
+                target,
+                property,
+                time,
+            })
+            .unwrap();
+    };
+    let held = f.testwl.hold_next_clipboard_pipe();
+    request(first);
+    f.wait_and_dispatch();
+    let pipe = held.try_recv().expect("first conversion was not requested");
+    request(second);
+    f.wait_and_dispatch();
+    let mut pollfd = [connection.pollfd.clone()];
+    assert_eq!(
+        poll(&mut pollfd, Some(&timespec_from_millis(150))).unwrap(),
+        0
+    );
+    std::io::PipeWriter::from(pipe).write_all(b"first").unwrap();
+
+    assert_eq!(connection.await_selection_notify().property(), first);
+    assert_eq!(connection.await_selection_notify().property(), second);
+    for (property, expected) in [(first, b"first".as_slice()), (second, b"second".as_slice())] {
+        let data = connection.get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property,
+            r#type: target,
+            long_offset: 0,
+            long_length: 16,
+        });
+        assert_eq!(data.value::<u8>(), expected);
+    }
+}
+
+fn x11_clipboard() -> (Fixture, Connection, x::Window, testwl::SurfaceId) {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    connection.set_selection_owner(window, connection.atoms.clipboard);
+    let targets = connection.await_selection_request();
+    connection.set_property(
+        targets.requestor(),
+        x::ATOM_ATOM,
+        targets.property(),
+        &[connection.atoms.mime1],
+    );
+    connection.send_selection_notify(&targets);
+    f.wait_and_dispatch();
+    (f, connection, window, surface)
+}
+
+#[test]
+fn slow_wayland_clipboard_reader_does_not_block_window_configure() {
+    use std::io::Read;
+
+    let (mut f, mut connection, window, surface) = x11_clipboard();
+    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let capacity = rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
+    let request = connection.await_selection_request();
+    assert_eq!(request.target(), connection.atoms.mime1);
+    let payload = vec![b'w'; capacity + 1];
+    connection.set_property(
+        request.requestor(),
+        connection.atoms.mime1,
+        request.property(),
+        &payload,
+    );
+    connection.send_selection_notify(&request);
+    // Leave the pipe full while the compositor configures an unrelated window.
+    connection
+        .send_and_check_request(&x::ChangeWindowAttributes {
+            window,
+            value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+    f.testwl
+        .configure_toplevel(surface, 140, 95, vec![xdg_toplevel::State::Activated]);
+    f.testwl.dispatch();
+    let xcb::Event::X(x::Event::ConfigureNotify(event)) = connection.await_event() else {
+        panic!("expected X11 window configure while the clipboard reader is paused");
+    };
+    assert_eq!(
+        (event.window(), event.width(), event.height()),
+        (window, 140, 95)
+    );
+    let mut received = Vec::new();
+    std::fs::File::from(reader)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, payload);
+}
+
+#[test]
+fn late_x11_clipboard_refusal_after_timeout() {
+    check_late_x11_clipboard_reply(false);
+}
+
+#[test]
+fn late_x11_clipboard_data_after_timeout() {
+    check_late_x11_clipboard_reply(true);
+}
+
+fn check_late_x11_clipboard_reply(data: bool) {
+    use std::io::Read;
+
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let first = f.testwl.request_clipboard_pipe("text/plain");
+    let old = connection.await_selection_request();
+    let second = f.testwl.request_clipboard_pipe("text/plain");
+
+    let mut fds = [PollFd::new(&first, PollFlags::IN)];
+    assert_eq!(
+        poll(&mut fds, Some(&timespec_from_millis(4000))).unwrap(),
+        1
+    );
+    assert!(fds[0].revents().contains(PollFlags::HUP));
+    let current = connection.await_selection_request();
+    assert_eq!(current.target(), old.target());
+    assert_eq!(current.selection(), old.selection());
+
+    // Both conversions use the same target and selection timestamp.
+    let stale = if data {
+        connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Replace,
+            window: old.requestor(),
+            property: old.property(),
+            r#type: old.target(),
+            data: b"old",
+        })
+    } else {
+        connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(old.requestor()),
+            event_mask: x::EventMask::empty(),
+            event: &x::SelectionNotifyEvent::new(
+                old.time(),
+                old.requestor(),
+                old.selection(),
+                old.target(),
+                x::ATOM_NONE,
+            ),
+        })
+    };
+    if data && stale.is_ok() {
+        connection.send_selection_notify(&old);
+    }
+    f.wait_and_dispatch();
+    connection.set_property(
+        current.requestor(),
+        current.target(),
+        current.property(),
+        b"new",
+    );
+    connection.send_selection_notify(&current);
+    let mut received = Vec::new();
+    std::fs::File::from(second)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"new");
+    assert!(matches!(
+        stale,
+        Err(xcb::ProtocolError::X(x::Error::Window(_), _))
+    ));
+}
+
+fn replace_x11_clipboard(f: &mut Fixture) -> Connection {
+    let mut replacement = Connection::new(&f.display);
+    let window = replacement.new_window(replacement.root, 0, 0, 20, 20, false);
+    replacement.set_selection_owner(window, replacement.atoms.clipboard);
+    let targets = replacement.await_selection_request();
+    assert_eq!(targets.target(), replacement.atoms.targets);
+    replacement.set_property(
+        targets.requestor(),
+        x::ATOM_ATOM,
+        targets.property(),
+        &[replacement.atoms.mime2],
+    );
+    replacement.send_selection_notify(&targets);
+    f.wait_and_dispatch();
+    assert_eq!(f.testwl.data_source_mimes(), ["blah/blah"]);
+    replacement
+}
+
+#[test]
+fn buffered_x11_clipboard_survives_owner_change() {
+    check_buffered_x11_clipboard(false);
+}
+
+#[test]
+fn buffered_x11_clipboard_survives_wayland_offer() {
+    check_buffered_x11_clipboard(true);
+}
+
+fn check_buffered_x11_clipboard(wayland: bool) {
+    use std::io::Read;
+
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let capacity = rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
+    let request = connection.await_selection_request();
+    let payload = vec![b'x'; capacity + 1];
+    connection.set_property(
+        request.requestor(),
+        request.target(),
+        request.property(),
+        &payload,
+    );
+    connection.send_selection_notify(&request);
+    let mut fds = [PollFd::new(&reader, PollFlags::IN)];
+    assert_eq!(
+        poll(&mut fds, Some(&timespec_from_millis(1000))).unwrap(),
+        1
+    );
+    assert!(fds[0].revents().contains(PollFlags::IN));
+
+    let _replacement = if wayland {
+        f.testwl.create_data_offer(vec![testwl::PasteData {
+            mime_type: "text/plain".into(),
+            data: b"new".to_vec(),
+        }]);
+        f.wait_and_dispatch();
+        connection.verify_clipboard_owner(connection.wm_window);
+        None
+    } else {
+        Some(replace_x11_clipboard(&mut f))
+    };
+    let mut received = Vec::new();
+    std::fs::File::from(reader)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, payload);
+}
+
+fn start_x11_incr(
+    f: &mut Fixture,
+    connection: &mut Connection,
+) -> (OwnedFd, x::SelectionRequestEvent) {
+    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let request = connection.await_selection_request();
+    let property = request.property();
+    let requestor = request.requestor();
+    connection.get_property_change_events(requestor);
+    connection.set_property(requestor, connection.atoms.incr, property, &[6u32]);
+    connection.send_selection_notify(&request);
+    assert_eq!(
+        connection.await_property_notify().state(),
+        x::Property::NewValue
+    );
+    assert_eq!(
+        connection.await_property_notify().state(),
+        x::Property::Delete
+    );
+    (reader, request)
+}
+
+#[test]
+fn closed_reader_unblocks_next_x11_conversion_during_incr() {
+    use std::io::Read;
+
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let (reader, previous) = start_x11_incr(&mut f, &mut connection);
+    let next = f.testwl.request_clipboard_pipe("text/plain");
+    drop(reader);
+    assert_eq!(
+        poll(
+            &mut [connection.pollfd.clone()],
+            Some(&timespec_from_millis(1000))
+        )
+        .unwrap(),
+        1,
+        "closing the first pipe should release the selection queue"
+    );
+    let request = connection.await_selection_request();
+    assert_ne!(request.requestor(), previous.requestor());
+    connection.set_property(
+        request.requestor(),
+        request.target(),
+        request.property(),
+        b"next",
+    );
+    connection.send_selection_notify(&request);
+    let mut received = Vec::new();
+    std::fs::File::from(next)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"next");
+}
+
+#[test]
+fn incr_x11_clipboard_survives_owner_change() {
+    use std::io::Read;
+
+    let (mut f, mut connection, window, _) = x11_clipboard();
+    let (reader, request) = start_x11_incr(&mut f, &mut connection);
+    let property = request.property();
+    let requestor = request.requestor();
+
+    let _replacement = replace_x11_clipboard(&mut f);
+    let xcb::Event::X(x::Event::SelectionClear(event)) = connection.await_event() else {
+        panic!("expected SelectionClear");
+    };
+    assert_eq!(event.owner(), window);
+    for data in [b"old".as_slice(), b"est", b""] {
+        connection.set_property(requestor, request.target(), property, data);
+        assert_eq!(
+            connection.await_property_notify().state(),
+            x::Property::NewValue
+        );
+        let ack = connection.await_property_notify();
+        assert_eq!(ack.atom(), property);
+        assert_eq!(ack.state(), x::Property::Delete);
+    }
+    let mut received = Vec::new();
+    std::fs::File::from(reader)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"oldest");
+}
+
+#[test]
+fn x11_owner_change_queued_behind_a_refusal() {
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let first = f.testwl.request_clipboard_pipe("text/plain");
+    let request = connection.await_selection_request();
+    let second = f.testwl.request_clipboard_pipe("text/plain");
+    f.wait_and_dispatch();
+    let mut replacement = Connection::new(&f.display);
+    let new_owner = replacement.new_window(replacement.root, 0, 0, 20, 20, false);
+
+    // Let the server queue both events before the WM can submit another conversion.
+    replacement.send_request(&x::GrabServer {});
+    replacement.send_request(&x::SendEvent {
+        propagate: false,
+        destination: x::SendEventDest::Window(request.requestor()),
+        event_mask: x::EventMask::empty(),
+        event: &x::SelectionNotifyEvent::new(
+            request.time(),
+            request.requestor(),
+            request.selection(),
+            request.target(),
+            x::ATOM_NONE,
+        ),
+    });
+    replacement.send_request(&x::SetSelectionOwner {
+        owner: new_owner,
+        selection: request.selection(),
+        time: x::CURRENT_TIME,
+    });
+    replacement.send_request(&x::UngrabServer {});
+    replacement.flush().unwrap();
+    assert_eq!(
+        replacement.await_selection_request().target(),
+        connection.atoms.targets
+    );
+    for reader in [&first, &second] {
+        let mut fds = [PollFd::new(reader, PollFlags::IN)];
+        assert_eq!(poll(&mut fds, Some(&timespec_from_millis(500))).unwrap(), 1);
+        assert!(fds[0].revents().contains(PollFlags::HUP));
+    }
+}
+
+#[test]
+fn queued_x11_clipboard_requests_do_not_follow_the_owner() {
+    use std::io::Read;
+
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let active = f.testwl.request_clipboard_pipe("text/plain");
+    let request = connection.await_selection_request();
+    let queued = f.testwl.request_clipboard_pipe("text/plain");
+    f.wait_and_dispatch();
+    let mut replacement = replace_x11_clipboard(&mut f);
+    let mut fds = [PollFd::new(&queued, PollFlags::IN)];
+    assert_eq!(poll(&mut fds, Some(&timespec_from_millis(500))).unwrap(), 1);
+    assert!(fds[0].revents().contains(PollFlags::HUP));
+
+    let current = f.testwl.request_clipboard_pipe("blah/blah");
+    connection.set_property(
+        request.requestor(),
+        request.target(),
+        request.property(),
+        b"old",
+    );
+    connection.send_selection_notify(&request);
+    let mut received = Vec::new();
+    std::fs::File::from(active)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"old");
+
+    let request = replacement.await_selection_request();
+    assert_eq!(request.target(), replacement.atoms.mime2);
+    replacement.set_property(
+        request.requestor(),
+        request.target(),
+        request.property(),
+        b"new",
+    );
+    replacement.send_selection_notify(&request);
+    received.clear();
+    std::fs::File::from(current)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"new");
+}
+
+#[test]
+fn x11_clipboard_offers_more_than_twenty_targets() {
+    let (mut f, mut connection, window, _) = x11_clipboard();
+    connection.set_selection_owner(window, connection.atoms.clipboard);
+    let request = connection.await_selection_request();
+    let targets: Vec<_> = (0..24)
+        .map(|i| {
+            connection
+                .get_reply(&x::InternAtom {
+                    name: format!("application/x-format-{i}").as_bytes(),
+                    only_if_exists: false,
+                })
+                .atom()
+        })
+        .collect();
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        &targets,
+    );
+    connection.send_selection_notify(&request);
+    f.wait_and_dispatch();
+    assert_eq!(f.testwl.data_source_mimes().len(), targets.len());
+}
+
+#[test]
+fn malformed_x11_targets_do_not_break_later_offers() {
+    let (mut f, mut connection, window, _) = x11_clipboard();
+    connection.set_selection_owner(window, connection.atoms.clipboard);
+    let request = connection.await_selection_request();
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        b"bad",
+    );
+    connection.send_selection_notify(&request);
+    f.wait_and_dispatch();
+    replace_x11_clipboard(&mut f);
 }

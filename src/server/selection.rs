@@ -1,6 +1,6 @@
 use super::clientside::SelectionEvents;
-use super::{InnerServerState, MyWorld, ServerState};
-use crate::{X11Selection, XConnection};
+use super::{InnerServerState, MyWorld};
+use crate::X11Selection;
 use log::{info, warn};
 use smithay_client_toolkit::data_device_manager::ReadPipe;
 use wayland_client::globals::GlobalList;
@@ -15,8 +15,9 @@ use smithay_client_toolkit::primary_selection::PrimarySelectionManagerState;
 use smithay_client_toolkit::primary_selection::device::PrimarySelectionDevice;
 use smithay_client_toolkit::primary_selection::offer::PrimarySelectionOffer;
 use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSource;
-use std::io::Read;
 use std::rc::{Rc, Weak};
+
+pub(crate) const MAX_CLIPBOARD_SIZE: usize = 16 * 1024 * 1024;
 
 pub(super) struct SelectionStates<S: X11Selection> {
     clipboard: Option<SelectionState<S, Clipboard>>,
@@ -24,7 +25,7 @@ pub(super) struct SelectionStates<S: X11Selection> {
 }
 
 impl<S: X11Selection> SelectionStates<S> {
-    pub fn new(global_list: &GlobalList, qh: &QueueHandle<MyWorld>) -> Self {
+    pub(super) fn new(global_list: &GlobalList, qh: &QueueHandle<MyWorld>) -> Self {
         Self {
             clipboard: DataDeviceManagerState::bind(global_list, qh)
                 .inspect_err(|e| {
@@ -39,7 +40,7 @@ impl<S: X11Selection> SelectionStates<S> {
         }
     }
 
-    pub fn seat_created(&mut self, qh: &QueueHandle<MyWorld>, seat: &WlSeat) {
+    pub(super) fn seat_created(&mut self, qh: &QueueHandle<MyWorld>, seat: &WlSeat) {
         if let Some(c) = &mut self.clipboard {
             c.device = Some(c.manager.get_data_device(qh, seat));
         }
@@ -146,28 +147,22 @@ impl<S: X11Selection> InnerServerState<S> {
     }
 }
 
-pub struct ForeignSelection<T: SelectionType> {
-    pub mime_types: Box<[String]>,
+pub(crate) struct ForeignSelection<T: SelectionType> {
+    pub(crate) mime_types: Box<[String]>,
     inner: T::Offer,
 }
 
 #[allow(private_bounds)]
 impl<T: SelectionType> ForeignSelection<T> {
-    pub(crate) fn receive(
-        &self,
-        mime_type: String,
-        state: &ServerState<impl XConnection>,
-    ) -> Vec<u8> {
-        let mut pipe = T::receive_offer(&self.inner, mime_type).unwrap();
-        state.queue.flush().unwrap();
-        let mut data = Vec::new();
-        pipe.read_to_end(&mut data).unwrap();
-        data
+    pub(crate) fn receive_async(&self, mime_type: String) -> std::io::Result<ReadPipe> {
+        let pipe = T::receive_offer(&self.inner, mime_type)?;
+        rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK)?;
+        Ok(pipe)
     }
 }
 
 #[allow(private_bounds, private_interfaces)]
-pub trait SelectionType: Sized {
+pub(crate) trait SelectionType: Sized {
     type Source;
     type Offer;
     type Manager;
@@ -198,8 +193,8 @@ pub trait SelectionType: Sized {
     fn get_mimes(offer: &Self::Offer) -> Box<[String]>;
 }
 
-pub enum Clipboard {}
-pub enum Primary {}
+pub(crate) enum Clipboard {}
+pub(crate) enum Primary {}
 
 #[allow(private_bounds, private_interfaces)]
 impl SelectionType for Clipboard {
