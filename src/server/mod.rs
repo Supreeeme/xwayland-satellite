@@ -1481,32 +1481,8 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
 
         let toplevel = xdg.get_toplevel(&self.qh, entity);
-        if let Some(hints) = &window.attrs.size_hints {
-            // The hints are in X11 pixels and the toplevel's limits are logical,
-            // as in event::update_size_hints.
-            let scale = self.world.get::<&SurfaceScaleFactor>(entity).unwrap().0;
-            if let Some(min) = &hints.min_size {
-                toplevel.set_min_size(
-                    (min.width as f64 / scale) as i32,
-                    (min.height as f64 / scale) as i32,
-                );
-            }
-            if let Some(max) = &hints.max_size {
-                toplevel.set_max_size(
-                    (max.width as f64 / scale) as i32,
-                    (max.height as f64 / scale) as i32,
-                );
-            }
-        }
-        // Application splash windows are usually startup displays, so reporting their dimensions
-        // as fixed has no downside. The upside is tiling Wayland compositors use fixed size as a
-        // heurisitc to display those windows on a seperate floating level.
-        // https://yalter.github.io/niri/Floating-Windows.html
-        if splash {
-            let dims = window.attrs.dims;
-            toplevel.set_min_size(dims.width.into(), dims.height.into());
-            toplevel.set_max_size(dims.width.into(), dims.height.into());
-        }
+        let size_hints = window.attrs.size_hints;
+        let dims = window.attrs.dims;
 
         let group = window.attrs.group.and_then(|win| {
             let id = self.windows.get(&win).copied()?;
@@ -1601,7 +1577,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             b.run_on(&mut self.world);
         }
 
-        ToplevelData {
+        let data = ToplevelData {
             xdg: XdgSurfaceData {
                 surface: xdg,
                 configured: false,
@@ -1613,7 +1589,24 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 wl: wl_decoration,
                 satellite: sat_decoration,
             },
+        };
+
+        if let Some(hints) = &size_hints {
+            let scale = self.world.get::<&SurfaceScaleFactor>(entity).unwrap().0;
+            event::update_size_hints(&data, hints, scale);
         }
+        // Application splash windows are usually startup displays, so reporting their dimensions
+        // as fixed has no downside. The upside is tiling Wayland compositors use fixed size as a
+        // heurisitc to display those windows on a seperate floating level.
+        // https://yalter.github.io/niri/Floating-Windows.html
+        if splash {
+            data.toplevel
+                .set_min_size(dims.width.into(), dims.height.into());
+            data.toplevel
+                .set_max_size(dims.width.into(), dims.height.into());
+        }
+
+        data
     }
 
     fn create_popup(&mut self, entity: Entity, xdg: XdgSurface, parent: x::Window) -> PopupData {
