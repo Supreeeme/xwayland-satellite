@@ -8,7 +8,8 @@ mod tests;
 
 use self::event::*;
 use crate::xstate::{
-    Decorations, MoveResizeDirection, WindowDims, WindowRole, WmHints, WmName, WmNormalHints,
+    Decorations, MoveResizeDirection, WinSize, WindowDims, WindowRole, WmHints, WmName,
+    WmNormalHints,
 };
 use crate::{X11Selection, XConnection, timespec_from_millis};
 use clientside::MyWorld;
@@ -1591,19 +1592,25 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             },
         };
 
-        if let Some(hints) = &size_hints {
-            let scale = self.world.get::<&SurfaceScaleFactor>(entity).unwrap().0;
-            event::update_size_hints(&data, hints, scale);
-        }
         // Application splash windows are usually startup displays, so reporting their dimensions
         // as fixed has no downside. The upside is tiling Wayland compositors use fixed size as a
         // heurisitc to display those windows on a seperate floating level.
         // https://yalter.github.io/niri/Floating-Windows.html
-        if splash {
-            data.toplevel
-                .set_min_size(dims.width.into(), dims.height.into());
-            data.toplevel
-                .set_max_size(dims.width.into(), dims.height.into());
+        let size_hints = if splash {
+            let size = WinSize {
+                width: dims.width.into(),
+                height: dims.height.into(),
+            };
+            Some(WmNormalHints {
+                min_size: Some(size),
+                max_size: Some(size),
+            })
+        } else {
+            size_hints
+        };
+        if let Some(hints) = &size_hints {
+            let scale = self.world.get::<&SurfaceScaleFactor>(entity).unwrap().0;
+            event::update_size_hints(&data, hints, scale);
         }
 
         data
