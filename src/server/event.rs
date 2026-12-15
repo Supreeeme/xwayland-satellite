@@ -302,10 +302,9 @@ impl SurfaceEvents {
             let window = *window;
             let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
             let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
-            let width = if pending.width > 0 {
-                (pending.width as f64 * scale_factor.0) as u16
-            } else {
-                window_data.attrs.dims.width
+            let width = match pending.width {
+                0 => window_data.attrs.dims.width,
+                w => 1.max((w as f64 * scale_factor.0) as u16),
             };
             let height = if pending.height > 0 {
                 let mut logical_height = pending.height;
@@ -319,10 +318,11 @@ impl SurfaceEvents {
                             .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
                     }
                 }
-                (logical_height as f64 * scale_factor.0) as u16
+                1.max((logical_height as f64 * scale_factor.0) as u16)
             } else {
                 window_data.attrs.dims.height
             };
+
             debug!(
                 "configuring {} ({window:?}): {x}x{y}, {width}x{height}",
                 data.get::<&WlSurface>().unwrap().id(),
