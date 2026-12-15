@@ -1668,24 +1668,22 @@ fn raise_window_on_pointer_event() {
 }
 
 #[test]
-fn pointer_button_after_popup_unmap() {
+fn pointer_button_after_unmap() {
     use s_proto::wl_pointer::ButtonState;
 
     let (mut f, comp) = TestFixture::new_with_compositor();
     let pointer =
         TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
-    let parent = Window::new(1);
-    let (_, parent_id) = f.create_toplevel(&comp, parent);
-    let popup = Window::new(2);
-    let (_, popup_id) = f.create_popup(&comp, PopupBuilder::new(popup, parent, parent_id));
+    let window = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, window);
 
-    // Unmap the popup before satellite processes the queued enter and button.
-    f.testwl.move_pointer_to(popup_id, 0.0, 0.0);
+    // Unmap the window before satellite processes the queued enter and button.
+    f.testwl.move_pointer_to(id, 0.0, 0.0);
     let ptr = f.testwl.pointer();
     ptr.button(25, 0, 0x110, ButtonState::Pressed);
     ptr.frame();
     f.testwl.dispatch();
-    f.satellite.unmap_window(popup);
+    f.satellite.unmap_window(window);
     f.run();
     f.run();
 
