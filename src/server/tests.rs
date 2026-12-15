@@ -1418,6 +1418,13 @@ fn window_group_properties() {
 #[test]
 fn splash_window_fixed_size() {
     let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let (_, output) = f.new_output(0, 0);
+    output.scale(2);
+    output.done();
+    f.run();
+    f.run();
+
     let splash = Window::new(1);
     let (buffer, surface) = comp.create_surface();
     let dims = WindowDims {
@@ -1440,8 +1447,8 @@ fn splash_window_fixed_size() {
     let id = f.testwl.last_created_surface_id().unwrap();
     let data = f.testwl.get_surface_data(id).unwrap();
     let toplevel = data.toplevel();
-    assert_eq!(toplevel.min_size, Some(testwl::Vec2 { x: 400, y: 300 }));
-    assert_eq!(toplevel.max_size, Some(testwl::Vec2 { x: 400, y: 300 }));
+    assert_eq!(toplevel.min_size, Some(testwl::Vec2 { x: 200, y: 150 }));
+    assert_eq!(toplevel.max_size, Some(testwl::Vec2 { x: 200, y: 150 }));
 }
 
 trait SelectionTest {
@@ -2655,11 +2662,6 @@ fn toplevel_size_limits_scaled() {
     f.run();
 
     let id = f.check_new_surface();
-    f.testwl.configure_toplevel(id, 50, 50, vec![]);
-    f.run();
-
-    f.testwl.move_surface_to_output(id, &output);
-    f.run();
 
     let data = f.testwl.get_surface_data(id).unwrap();
     let toplevel = data.toplevel();
