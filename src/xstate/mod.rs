@@ -754,12 +754,14 @@ impl XState {
     fn get_wm_hints(&self, window: x::Window) -> XResult<Option<WmHints>> {
         let cookie = self.get_property_cookie(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, 9);
         let resolver = |reply: x::GetPropertyReply| {
-            let data: [u32; 9] = reply.value().try_into().unwrap_or([0; 9]);
+            let data: [u32; 9] = reply.value().try_into().ok()?;
             let hints = WmHints::from(data);
             trace!("wm hints: {hints:?}");
-            hints
+            Some(hints)
         };
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        PropertyCookieWrapper::new(&self.connection, cookie)
+            .resolve(resolver)
+            .map(Option::flatten)
     }
 
     fn get_protocols(&self, window: x::Window) -> XResult<Option<Vec<x::Atom>>> {
@@ -772,11 +774,13 @@ impl XState {
         let cookie =
             self.get_property_cookie(window, x::ATOM_WM_NORMAL_HINTS, x::ATOM_WM_SIZE_HINTS, 18);
         let resolver = |reply: x::GetPropertyReply| {
-            let data: [u32; 18] = reply.value().try_into().unwrap_or([0; 18]);
-            WmNormalHints::from(data)
+            let data: [u32; 18] = reply.value().try_into().ok()?;
+            Some(WmNormalHints::from(data))
         };
 
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        PropertyCookieWrapper::new(&self.connection, cookie)
+            .resolve(resolver)
+            .map(Option::flatten)
     }
 
     fn get_motif_wm_hints(&self, window: x::Window) -> XResult<Option<motif::Hints>> {
@@ -787,11 +791,13 @@ impl XState {
             5,
         );
         let resolver = |reply: x::GetPropertyReply| {
-            let data: [u32; 5] = reply.value().try_into().unwrap_or([0; 5]);
-            motif::Hints::from(data)
+            let data: [u32; 5] = reply.value().try_into().ok()?;
+            Some(motif::Hints::from(data))
         };
 
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        PropertyCookieWrapper::new(&self.connection, cookie)
+            .resolve(resolver)
+            .map(Option::flatten)
     }
 
     fn get_transient_for(&self, window: x::Window) -> XResult<Option<x::Window>> {
@@ -857,12 +863,15 @@ impl XState {
 
         match event.atom() {
             x if x == x::ATOM_WM_HINTS => {
-                let hints = unwrap_or_skip_bad_window_ret!(self.get_wm_hints(window)).unwrap();
-                server_state.set_win_hints(window, hints);
+                if let Some(hints) = unwrap_or_skip_bad_window_ret!(self.get_wm_hints(window)) {
+                    server_state.set_win_hints(window, hints);
+                }
             }
             x if x == x::ATOM_WM_NORMAL_HINTS => {
-                let hints = unwrap_or_skip_bad_window_ret!(self.get_wm_size_hints(window)).unwrap();
-                server_state.set_size_hints(window, hints);
+                if let Some(hints) = unwrap_or_skip_bad_window_ret!(self.get_wm_size_hints(window))
+                {
+                    server_state.set_size_hints(window, hints);
+                }
             }
             x if x == x::ATOM_WM_NAME => {
                 let name = unwrap_or_skip_bad_window_ret!(self.get_wm_name(window)).unwrap();
@@ -877,9 +886,10 @@ impl XState {
                 server_state.set_win_class(window, class);
             }
             x if x == self.atoms.motif_wm_hints => {
-                let motif_hints =
-                    unwrap_or_skip_bad_window_ret!(self.get_motif_wm_hints(window)).unwrap();
-                if let Some(decorations) = motif_hints.decorations {
+                if let Some(motif_hints) =
+                    unwrap_or_skip_bad_window_ret!(self.get_motif_wm_hints(window))
+                    && let Some(decorations) = motif_hints.decorations
+                {
                     server_state.set_win_decorations(window, decorations);
                 }
             }

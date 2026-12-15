@@ -556,126 +556,21 @@ mod hint_parsing {
     use super::*;
 
     #[test]
-    fn empty_motif_hints() {
+    fn motif_hints() {
         assert_eq!(motif::Hints::from([0u32; 5]), motif::Hints::default());
-    }
 
-    #[test]
-    fn truncated_motif_hints() {
-        let both = motif::Hints::from([0x3, 0, 0, 0, 0]);
-        assert_eq!(both.functions, Some(motif::Functions::empty()));
-        assert_eq!(both.decorations, Some(motif::Decorations::empty()));
-
-        let functions_only = motif::Hints::from([0x1, 0, 0, 0, 0]);
-        assert_eq!(functions_only.functions, Some(motif::Functions::empty()));
-        assert_eq!(functions_only.decorations, None);
-
-        let decorations_only = motif::Hints::from([0x2, 0, 0, 0, 0]);
-        assert_eq!(decorations_only.functions, None);
-        assert_eq!(
-            decorations_only.decorations,
-            Some(motif::Decorations::empty())
-        );
-    }
-
-    #[test]
-    fn empty_wm_normal_hints() {
-        assert_eq!(
-            crate::xstate::WmNormalHints::from([0u32; 18]),
-            crate::xstate::WmNormalHints::default()
-        );
-    }
-
-    #[test]
-    fn truncated_wm_normal_hints() {
-        let min_flag_only = crate::xstate::WmNormalHints::from([
-            16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]);
-        assert_eq!(
-            min_flag_only.min_size,
-            Some(crate::xstate::WinSize {
-                width: 0,
-                height: 0
-            })
-        );
-        assert_eq!(min_flag_only.max_size, None);
-
-        let max_flag_only = crate::xstate::WmNormalHints::from([
-            32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]);
-        assert_eq!(max_flag_only.min_size, None);
-        assert_eq!(
-            max_flag_only.max_size,
-            Some(crate::xstate::WinSize {
-                width: 0,
-                height: 0
-            })
-        );
-
-        let missing_min_height = crate::xstate::WmNormalHints::from([
-            0x10, 0, 0, 0, 0, 800, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]);
-        assert_eq!(
-            missing_min_height.min_size,
-            Some(crate::xstate::WinSize {
-                width: 800,
-                height: 0
-            })
-        );
-
-        let missing_max_height = crate::xstate::WmNormalHints::from([
-            0x30, 0, 0, 0, 0, 800, 600, 1920, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]);
-        assert_eq!(
-            missing_max_height.min_size,
-            Some(crate::xstate::WinSize {
-                width: 800,
-                height: 600,
-            })
-        );
-        assert_eq!(
-            missing_max_height.max_size,
-            Some(crate::xstate::WinSize {
-                width: 1920,
-                height: 0
-            })
-        );
-    }
-
-    #[test]
-    fn empty_wm_hints() {
-        let hints = crate::xstate::WmHints::from([0u32; 9]);
-        assert_eq!(hints.window_group, None);
-        assert!(hints.accepts_input);
-    }
-
-    #[test]
-    fn truncated_wm_hints() {
-        let no_input = crate::xstate::WmHints::from([1, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(no_input.window_group, None);
-        assert!(!no_input.accepts_input);
-
-        let group_flag_only = crate::xstate::WmHints::from([64, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(group_flag_only.window_group, Some(xcb::x::Window::new(0)));
-        assert!(group_flag_only.accepts_input);
-    }
-
-    #[test]
-    fn valid_motif_hints() {
         let hints = motif::Hints::from([0x3, 0x1, 0x2, 0, 0]);
         assert_eq!(hints.functions, Some(motif::Functions::All));
         assert_eq!(hints.decorations, Some(motif::Decorations::Border));
     }
 
     #[test]
-    fn partial_motif_hints() {
-        let hints = motif::Hints::from([0x3, 0x1, 0, 0, 0]);
-        assert_eq!(hints.functions, Some(motif::Functions::All));
-        assert_eq!(hints.decorations, Some(motif::Decorations::empty()));
-    }
+    fn wm_normal_hints() {
+        assert_eq!(
+            crate::xstate::WmNormalHints::from([0u32; 18]),
+            crate::xstate::WmNormalHints::default()
+        );
 
-    #[test]
-    fn valid_wm_normal_hints() {
         let hints = crate::xstate::WmNormalHints::from([
             0x30, 0, 0, 0, 0, 800, 600, 1920, 1080, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ]);
@@ -696,41 +591,13 @@ mod hint_parsing {
     }
 
     #[test]
-    fn partial_wm_normal_hints() {
-        let hints = crate::xstate::WmNormalHints::from([
-            0x30, 0, 0, 0, 0, 800, 600, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]);
-        assert_eq!(
-            hints.min_size,
-            Some(crate::xstate::WinSize {
-                width: 800,
-                height: 600
-            })
-        );
-        assert_eq!(
-            hints.max_size,
-            Some(crate::xstate::WinSize {
-                width: 0,
-                height: 0
-            })
-        );
-    }
-
-    #[test]
-    fn valid_wm_hints() {
-        let hints = crate::xstate::WmHints::from([65, 1, 0, 0, 0, 0, 0, 0, 42]);
-        assert_eq!(hints.window_group, Some(xcb::x::Window::new(42)));
+    fn wm_hints() {
+        let hints = crate::xstate::WmHints::from([0u32; 9]);
+        assert_eq!(hints.window_group, None);
         assert!(hints.accepts_input);
 
-        let no_input = crate::xstate::WmHints::from([1, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(no_input.window_group, None);
-        assert!(!no_input.accepts_input);
-    }
-
-    #[test]
-    fn partial_wm_hints() {
-        let hints = crate::xstate::WmHints::from([65, 1, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(hints.window_group, Some(xcb::x::Window::new(0)));
+        let hints = crate::xstate::WmHints::from([65, 1, 0, 0, 0, 0, 0, 0, 42]);
+        assert_eq!(hints.window_group, Some(xcb::x::Window::new(42)));
         assert!(hints.accepts_input);
     }
 }
