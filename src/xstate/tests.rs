@@ -596,8 +596,8 @@ mod hint_parsing {
         assert_eq!(hints.window_group, None);
         assert!(hints.accepts_input);
 
-        let hints = crate::xstate::WmHints::from([65, 1, 0, 0, 0, 0, 0, 0, 42]);
+        let hints = crate::xstate::WmHints::from([0x41, 0, 0, 0, 0, 0, 0, 0, 42]);
         assert_eq!(hints.window_group, Some(xcb::x::Window::new(42)));
-        assert!(hints.accepts_input);
+        assert!(!hints.accepts_input);
     }
 }

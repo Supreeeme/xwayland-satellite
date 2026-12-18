@@ -2153,10 +2153,10 @@ fn xdg_decorations() {
 
 #[test]
 fn empty_and_truncated_wm_hints() {
-    for hints in [&[][..], &[0u32][..]] {
-        let mut f = Fixture::new();
-        let mut connection = Connection::new(&f.display);
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
 
+    for hints in [&[][..], &[0u32][..]] {
         let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
         connection.set_property(
             window,

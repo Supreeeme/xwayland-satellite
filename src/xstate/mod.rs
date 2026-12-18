@@ -77,12 +77,12 @@ impl PropertyCookieWrapper<'_> {
         PropertyCookieWrapper { connection, cookie }
     }
     /// Get the result from our property cookie.
-    fn resolve<F>(self, f: impl FnOnce(x::GetPropertyReply) -> F) -> XResult<Option<F>> {
+    fn resolve<F>(self, f: impl FnOnce(x::GetPropertyReply) -> Option<F>) -> XResult<Option<F>> {
         let reply = self.connection.wait_for_reply(self.cookie)?;
         if reply.r#type() == x::ATOM_NONE {
             Ok(None)
         } else {
-            Ok(Some(f(reply)))
+            Ok(f(reply))
         }
     }
 }
@@ -719,7 +719,7 @@ impl XState {
             let instance = fields.next();
             let class = fields.next().or(instance).unwrap_or(&[]);
             trace!("{window:?} class: {class:?}");
-            String::from_utf8_lossy(class).to_string()
+            Some(String::from_utf8_lossy(class).to_string())
         };
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
@@ -732,7 +732,7 @@ impl XState {
             // https://github.com/Smithay/wayland-rs/issues/748
             let data = data.split(|byte| *byte == 0).next().unwrap();
             let name = String::from_utf8_lossy(data).to_string();
-            WmName::WmName(name)
+            Some(WmName::WmName(name))
         };
 
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
@@ -745,7 +745,7 @@ impl XState {
             let data: &[u8] = reply.value();
             let data = data.split(|byte| *byte == 0).next().unwrap();
             let name = String::from_utf8_lossy(data).to_string();
-            WmName::NetWmName(name)
+            Some(WmName::NetWmName(name))
         };
 
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
@@ -759,14 +759,12 @@ impl XState {
             trace!("wm hints: {hints:?}");
             Some(hints)
         };
-        PropertyCookieWrapper::new(&self.connection, cookie)
-            .resolve(resolver)
-            .map(Option::flatten)
+        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
     fn get_protocols(&self, window: x::Window) -> XResult<Option<Vec<x::Atom>>> {
         let cookie = self.get_property_cookie(window, self.atoms.wm_protocols, x::ATOM_ATOM, 10);
-        let resolver = |reply: x::GetPropertyReply| reply.value::<x::Atom>().to_vec();
+        let resolver = |reply: x::GetPropertyReply| Some(reply.value::<x::Atom>().to_vec());
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
@@ -778,9 +776,7 @@ impl XState {
             Some(WmNormalHints::from(data))
         };
 
-        PropertyCookieWrapper::new(&self.connection, cookie)
-            .resolve(resolver)
-            .map(Option::flatten)
+        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
     fn get_motif_wm_hints(&self, window: x::Window) -> XResult<Option<motif::Hints>> {
@@ -795,23 +791,19 @@ impl XState {
             Some(motif::Hints::from(data))
         };
 
-        PropertyCookieWrapper::new(&self.connection, cookie)
-            .resolve(resolver)
-            .map(Option::flatten)
+        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
     fn get_transient_for(&self, window: x::Window) -> XResult<Option<x::Window>> {
         let cookie =
             self.get_property_cookie(window, self.atoms.wm_transient_for, x::ATOM_WINDOW, 1);
         let resolver = |reply: x::GetPropertyReply| reply.value::<x::Window>().first().copied();
-        PropertyCookieWrapper::new(&self.connection, cookie)
-            .resolve(resolver)
-            .map(Option::flatten)
+        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
     fn get_net_wm_window_types(&self, window: x::Window) -> XResult<Option<Vec<x::Atom>>> {
         let cookie = self.get_property_cookie(window, self.window_atoms.ty, x::ATOM_ATOM, 10);
-        let resolver = |reply: x::GetPropertyReply| reply.value::<x::Atom>().to_vec();
+        let resolver = |reply: x::GetPropertyReply| Some(reply.value::<x::Atom>().to_vec());
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
