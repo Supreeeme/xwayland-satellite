@@ -1,3 +1,4 @@
+use super::PendingWindowConfigure;
 use super::clientside::LateInitObjectKey;
 use super::decoration::DecorationMarker;
 use super::*;
@@ -49,14 +50,21 @@ use wayland_server::protocol::{
 };
 
 #[derive(Copy, Clone)]
-pub(super) struct SurfaceScaleFactor(pub f64);
+pub(super) struct SurfaceScaleFactor(pub(super) f64);
+
+#[derive(Default)]
+pub(super) struct EnteredOutputs {
+    pub(super) outputs: Vec<Entity>,
+    pending_scale: Option<f64>,
+}
 
 #[derive(hecs::Bundle)]
 pub(super) struct SurfaceBundle {
-    pub client: client::wl_surface::WlSurface,
-    pub server: WlSurface,
-    pub viewport: WpViewport,
-    pub scale: SurfaceScaleFactor,
+    pub(super) client: client::wl_surface::WlSurface,
+    pub(super) server: WlSurface,
+    pub(super) viewport: WpViewport,
+    pub(super) scale: SurfaceScaleFactor,
+    pub(super) entered_outputs: EnteredOutputs,
 }
 
 #[derive(Debug)]
@@ -95,7 +103,30 @@ impl Event for SurfaceEvents {
                 wp_fractional_scale_v1::Event::PreferredScale { scale } => {
                     let state = state.deref_mut();
                     let entity = state.world.entity(target).unwrap();
+                    if scale == 0 {
+                        return;
+                    }
                     let factor = scale as f64 / 120.0;
+                    if state.compositor_scaling {
+                        let Some(mut entered) = entity.get::<&mut EnteredOutputs>() else {
+                            return;
+                        };
+                        match entered.outputs.as_slice() {
+                            [] => entered.pending_scale = Some(factor),
+                            [output]
+                                if apply_surface_preference(
+                                    &state.world,
+                                    *output,
+                                    factor,
+                                    state.global_scale,
+                                ) =>
+                            {
+                                state.updated_outputs.push(*output);
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
                     debug!(
                         "{} scale factor: {}",
                         entity.get::<&WlSurface>().unwrap().id(),
@@ -103,11 +134,12 @@ impl Event for SurfaceEvents {
                     );
 
                     entity.get::<&mut SurfaceScaleFactor>().unwrap().0 = factor;
-
                     if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied()
                         && update_output_scale(
                             state.world.query_one(output).unwrap(),
                             OutputScaleFactor::Fractional(factor),
+                            state.compositor_scaling,
+                            state.global_scale,
                         )
                     {
                         state.updated_outputs.push(output);
@@ -204,25 +236,36 @@ impl SurfaceEvents {
                 let Some(output) = output_data.get::<&WlOutput>() else {
                     return;
                 };
+                let Some(offset) =
+                    output_position(output_entity, &state.global_output_offset, &state.world)
+                else {
+                    return;
+                };
 
                 surface.enter(&output);
                 let on_output = OnOutput(output_entity);
 
                 debug!("{} entered {}", surface.id(), output.id());
 
+                if let Some(mut entered) = data.get::<&mut EnteredOutputs>()
+                    && !entered.outputs.contains(&output_entity)
+                {
+                    entered.outputs.push(output_entity);
+                    if let Some(scale) = entered.pending_scale.take()
+                        && apply_surface_preference(
+                            &state.world,
+                            output_entity,
+                            scale,
+                            state.global_scale,
+                        )
+                    {
+                        state.updated_outputs.push(output_entity);
+                    }
+                }
+
                 let mut query = data.query::<(&x::Window, &mut WindowData)>();
                 if let Some((window, win_data)) = query.get() {
-                    let Some(dimensions) = output_data.get::<&OutputDimensions>() else {
-                        return;
-                    };
-                    win_data.update_output_offset(
-                        *window,
-                        WindowOutputOffset {
-                            x: dimensions.x - state.global_output_offset.x.value,
-                            y: dimensions.y - state.global_output_offset.y.value,
-                        },
-                        connection,
-                    );
+                    win_data.update_output_offset(*window, offset, connection);
                     if state.last_focused_toplevel == Some(*window) {
                         let output = get_output_name(Some(&on_output), &state.world);
                         debug!("focused window changed outputs - resetting primary output");
@@ -230,21 +273,27 @@ impl SurfaceEvents {
                     }
 
                     if state.fractional_scale.is_none() {
-                        let output_scale = output_data.get::<&OutputScaleFactor>().unwrap().get();
+                        let output_scale = if state.compositor_scaling {
+                            state.global_scale
+                        } else {
+                            output_data.get::<&OutputScaleFactor>().unwrap().get()
+                        };
                         data.get::<&mut SurfaceScaleFactor>().unwrap().0 = output_scale;
                         drop(query);
                         update_surface_viewport(
                             &state.world,
                             state.world.query_one(target).unwrap(),
                         );
-                    } else {
-                        let scale = data.get::<&SurfaceScaleFactor>().unwrap();
-                        if update_output_scale(
+                    } else if !state.compositor_scaling
+                        && let Some(scale) = data.get::<&SurfaceScaleFactor>()
+                        && update_output_scale(
                             state.world.query_one(on_output.0).unwrap(),
                             OutputScaleFactor::Fractional(scale.0),
-                        ) {
-                            state.updated_outputs.push(on_output.0);
-                        }
+                            state.compositor_scaling,
+                            state.global_scale,
+                        )
+                    {
+                        state.updated_outputs.push(on_output.0);
                     }
                 }
                 cmd.insert_one(target, on_output);
@@ -255,11 +304,21 @@ impl SurfaceEvents {
                     return;
                 };
                 surface.leave(&output);
+                if let Ok(mut entered) = state.world.get::<&mut EnteredOutputs>(target) {
+                    entered.outputs.retain(|&e| e != output_entity);
+                }
                 if data
                     .get::<&OnOutput>()
                     .is_some_and(|o| o.0 == output_entity)
                 {
                     cmd.remove_one::<OnOutput>(target);
+                    if let Ok(entered) = state.world.get::<&EnteredOutputs>(target)
+                        && let Some(&next_output) = entered.outputs.first()
+                    {
+                        cmd.insert_one(target, OnOutput(next_output));
+                        state.updated_outputs.push(next_output);
+                        state.restore_fallback_scale(target, next_output);
+                    }
                 }
             }
             Event::PreferredBufferScale { .. } => {}
@@ -291,36 +350,57 @@ impl SurfaceEvents {
         drop(xdg);
 
         if let Some(pending) = pending {
+            // Read the parent before taking a mutable WindowData borrow.
+            let parent = match data.get::<&SurfaceRole>().as_deref() {
+                Some(SurfaceRole::Popup(Some(popup))) => state.popup_parent_geometry(popup.parent),
+                _ => None,
+            };
             let mut query = data.query::<(
                 &SurfaceScaleFactor,
                 &x::Window,
                 &mut WindowData,
-                &SurfaceRole,
+                &mut SurfaceRole,
             )>();
             let (scale_factor, window, window_data, role) = query.get().unwrap();
 
             let window = *window;
-            let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
-            let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
-            let width = match pending.width {
-                0 => window_data.attrs.dims.width,
-                w => 1.max((w as f64 * scale_factor.0) as u16),
-            };
-            let height = if pending.height > 0 {
-                let mut logical_height = pending.height;
-                if let SurfaceRole::Toplevel(Some(toplevel)) = role
-                    && let Some(d) = &toplevel.decoration.satellite
-                {
-                    let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
-                    if d.will_draw_decorations(surface_width) {
-                        logical_height = (logical_height
-                            - DecorationsDataSatellite::TITLEBAR_HEIGHT)
-                            .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
-                    }
-                }
-                1.max((logical_height as f64 * scale_factor.0) as u16)
+            let is_popup = matches!(role, SurfaceRole::Popup(_));
+            let (x, y, width, height) = if is_popup {
+                let dims = window_data.attrs.dims;
+                let (x, y) = parent.map_or((i32::from(dims.x), i32::from(dims.y)), |parent| {
+                    parent.configured_position(dims, scale_factor.0, pending.x, pending.y)
+                });
+                (x, y, dims.width, dims.height)
             } else {
-                window_data.attrs.dims.height
+                let x = scaled_output_edge(i64::from(pending.x), scale_factor.0)
+                    .saturating_add(window_data.output_offset.x);
+                let y = scaled_output_edge(i64::from(pending.y), scale_factor.0)
+                    .saturating_add(window_data.output_offset.y);
+                let width = if pending.width > 0 {
+                    configured_dimension(pending.width, scale_factor.0)
+                } else {
+                    window_data.attrs.dims.width
+                };
+                let mut logical_height = pending.height;
+                if let SurfaceRole::Toplevel(Some(toplevel)) = role {
+                    if let Some(d) = &toplevel.decoration.satellite {
+                        let surface_width = viewport_dimension(width, scale_factor.0);
+                        if logical_height > 0 && d.will_draw_decorations(surface_width) {
+                            let bar_h = DecorationsDataSatellite::TITLEBAR_HEIGHT;
+                            logical_height = (logical_height - bar_h).max(bar_h);
+                        }
+                    }
+                    toplevel.constrained_size = ((toplevel.maximized || toplevel.fullscreen)
+                        && pending.width > 0
+                        && logical_height > 0)
+                        .then_some((pending.width, logical_height));
+                }
+                let height = if logical_height > 0 {
+                    configured_dimension(logical_height, scale_factor.0)
+                } else {
+                    window_data.attrs.dims.height
+                };
+                (x, y, width, height)
             };
 
             debug!(
@@ -329,19 +409,17 @@ impl SurfaceEvents {
             );
 
             window_data.attrs.dims = WindowDims {
-                x: x as i16,
-                y: y as i16,
-                width,
-                height,
+                x: x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                y: y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                width: width.clamp(1, u16::MAX),
+                height: height.clamp(1, u16::MAX),
             };
-            let pending = PendingSurfaceState {
-                x,
-                y,
-                width: width as _,
-                height: height as _,
-            };
+            // Use the latest dimensions if another event moves the window in this batch.
             drop(query);
-            state.world.insert_one(target, pending).unwrap();
+            state
+                .world
+                .insert_one(target, PendingWindowConfigure)
+                .unwrap();
             update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
         }
 
@@ -387,6 +465,8 @@ impl SurfaceEvents {
 
                 let mut role = data.get::<&mut SurfaceRole>().unwrap();
                 if let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role {
+                    toplevel.maximized =
+                        states.contains(&(u32::from(xdg_toplevel::State::Maximized) as u8));
                     let prev_fs = toplevel.fullscreen;
                     toplevel.fullscreen =
                         states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
@@ -461,13 +541,25 @@ impl SurfaceEvents {
             }
             xdg_popup::Event::Repositioned { .. } => {}
             xdg_popup::Event::PopupDone => {
-                state
-                    .connection
-                    .unmap_window(*data.get::<&x::Window>().unwrap());
+                let window = *data.get::<&x::Window>().unwrap();
+                debug!("xdg_popup::PopupDone received for {window:?}");
+                state.connection.unmap_window(window);
             }
             other => todo!("{other:?}"),
         }
     }
+}
+
+// Round both ways: truncating the buffer size can lose a logical pixel at 125%.
+pub(super) fn configured_dimension(logical: i32, scale: f64) -> u16 {
+    ((logical as f64 * scale).round() as u16).max(1)
+}
+
+pub(super) fn viewport_dimension(physical: u16, scale: f64) -> i32 {
+    if physical == 0 {
+        return 0;
+    }
+    ((physical as f64 / scale).round() as i32).max(1)
 }
 
 pub(super) fn update_surface_viewport(
@@ -484,8 +576,8 @@ pub(super) fn update_surface_viewport(
     let dims = &window_data.attrs.dims;
     let size_hints = &window_data.attrs.size_hints;
 
-    let width = (dims.width as f64 / scale_factor.0).ceil() as i32;
-    let height = (dims.height as f64 / scale_factor.0).ceil() as i32;
+    let width = viewport_dimension(dims.width, scale_factor.0);
+    let height = viewport_dimension(dims.height, scale_factor.0);
     if width > 0 && height > 0 {
         viewport.set_destination(width, height);
     }
@@ -506,6 +598,13 @@ pub(super) fn update_surface_viewport(
         && let Some(data) = toplevel_data
     {
         update_size_hints(data, hints, scale_factor.0);
+    }
+
+    // Release the mutable role borrow before querying the surface's input transform.
+    let entity = surface.data::<Entity>().copied();
+    drop(surface_query);
+    if let Some(entity) = entity {
+        dispatch::refresh_input_region(world, entity);
     }
 }
 
@@ -553,6 +652,7 @@ impl Event for client::wl_seat::Event {
 }
 
 struct PendingEnter(client::wl_pointer::Event);
+#[derive(Clone, Copy)]
 enum CurrentSurface {
     Xwayland(Entity),
     Decoration(Entity),
@@ -563,7 +663,7 @@ impl CurrentSurface {
         matches!(self, Self::Decoration(..))
     }
 }
-pub struct LastClickSerial(pub client::wl_seat::WlSeat, pub u32);
+pub(super) struct LastClickSerial(pub(super) client::wl_seat::WlSeat, pub(super) u32);
 
 impl Event for client::wl_pointer::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
@@ -653,9 +753,14 @@ impl Event for client::wl_pointer::Event {
                 cmd.insert(target, (*scale,));
 
                 let surface_is_popup = matches!(role, SurfaceRole::Popup(_));
+                let scales = if state.compositor_scaling {
+                    get_surface_input_scales(&state.world, surface_entity.unwrap())
+                } else {
+                    (scale.0, scale.0)
+                };
                 let mut do_enter = || {
                     debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
-                    server.enter(serial, surface, surface_x * scale.0, surface_y * scale.0);
+                    server.enter(serial, surface, surface_x * scales.0, surface_y * scales.1);
                     connection.raise_to_top(*window);
                     if !surface_is_popup {
                         state.last_hovered = Some(*window);
@@ -735,17 +840,33 @@ impl Event for client::wl_pointer::Event {
                         return;
                     }
                 }
-                let (server, scale) = state
+                let scale_factor = state
                     .world
-                    .query_one_mut::<(&WlPointer, &SurfaceScaleFactor)>(target)
-                    .unwrap();
+                    .get::<&CurrentSurface>(target)
+                    .ok()
+                    .and_then(|surf| match &*surf {
+                        CurrentSurface::Xwayland(e) => {
+                            if state.compositor_scaling {
+                                Some(get_surface_input_scales(&state.world, *e))
+                            } else {
+                                state
+                                    .world
+                                    .get::<&SurfaceScaleFactor>(*e)
+                                    .ok()
+                                    .map(|s| (s.0, s.0))
+                            }
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or((1.0, 1.0));
+                let server = state.world.get::<&WlPointer>(target).unwrap();
                 trace!(
                     target: "pointer_position",
                     "pointer motion {} {}",
-                    surface_x * scale.0,
-                    surface_y * scale.0
+                    surface_x * scale_factor.0,
+                    surface_y * scale_factor.1
                 );
-                server.motion(time, surface_x * scale.0, surface_y * scale.0);
+                server.motion(time, surface_x * scale_factor.0, surface_y * scale_factor.1);
             }
             Self::Button {
                 serial,
@@ -770,12 +891,10 @@ impl Event for client::wl_pointer::Event {
                 let mut cmd = CommandBuffer::new();
 
                 // from linux/input-event-codes.h
-                mod button_codes {
-                    pub const LEFT: u32 = 0x110;
-                }
+                const BTN_LEFT: u32 = 0x110;
 
                 if button_state == WEnum::Value(client::wl_pointer::ButtonState::Pressed)
-                    && button == button_codes::LEFT
+                    && button == BTN_LEFT
                 {
                     match current_surface {
                         CurrentSurface::Xwayland(entity) => {
@@ -998,51 +1117,184 @@ impl Event for client::wl_touch::Event {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(super) struct OnOutput(pub Entity);
+pub(super) struct OnOutput(pub(super) Entity);
 struct OutputName(String);
 fn get_output_name(output: Option<&OnOutput>, world: &World) -> Option<String> {
-    output.map(|o| world.get::<&OutputName>(o.0).unwrap().0.clone())
+    let name = world.get::<&OutputName>(output?.0).ok()?;
+    Some(name.0.clone())
+}
+
+impl<S: X11Selection> InnerServerState<S> {
+    pub(crate) fn window_output_name(&self, window: x::Window) -> Option<String> {
+        let entity = self.windows.get(&window)?;
+        let output = self.world.get::<&OnOutput>(*entity).ok()?;
+        get_output_name(Some(&output), &self.world)
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub(super) enum OutputScaleFactor {
     Output(i32),
+    Preferred(f64),
     Fractional(f64),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct TrueOutputScaleFactor(pub(super) OutputScaleFactor);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct X11OutputPosition {
+    pub(super) x: i32,
+    pub(super) y: i32,
+}
+
+pub(super) fn recalculate_x11_output_positions(
+    world: &mut World,
+    compositor_scaling: bool,
+    global_scale: f64,
+) {
+    if !compositor_scaling {
+        return;
+    }
+
+    let mut positions: Vec<_> = world
+        .query::<&OutputDimensions>()
+        .iter()
+        .map(|(entity, dims)| (entity, dims.x, dims.y))
+        .collect();
+    let Some(min_x) = positions.iter().map(|(_, x, _)| *x).min() else {
+        return;
+    };
+    let min_y = positions.iter().map(|(_, _, y)| *y).min().unwrap();
+    for (entity, x, y) in positions.drain(..) {
+        let x = scaled_output_edge(i64::from(x) - i64::from(min_x), global_scale);
+        let y = scaled_output_edge(i64::from(y) - i64::from(min_y), global_scale);
+        world
+            .insert_one(entity, X11OutputPosition { x, y })
+            .unwrap();
+    }
+}
+
+pub(super) fn get_surface_input_scales(world: &World, e: Entity) -> (f64, f64) {
+    let scale = world
+        .get::<&SurfaceScaleFactor>(e)
+        .ok()
+        .map(|s| s.0)
+        .unwrap_or(1.0);
+    let win_data = world.get::<&WindowData>(e).ok();
+
+    let is_fullscreen = world
+        .get::<&SurfaceRole>(e)
+        .ok()
+        .map(|r| match &*r {
+            SurfaceRole::Toplevel(Some(toplevel)) => toplevel.fullscreen,
+            _ => false,
+        })
+        .unwrap_or(false);
+
+    // A letterboxed fullscreen window can have a smaller viewport than its output.
+    if is_fullscreen && let Some(window) = win_data {
+        let dims = window.attrs.dims;
+        let logical_w = viewport_dimension(dims.width, scale);
+        let logical_h = viewport_dimension(dims.height, scale);
+        if logical_w > 0 && logical_h > 0 {
+            return (
+                f64::from(dims.width) / f64::from(logical_w),
+                f64::from(dims.height) / f64::from(logical_h),
+            );
+        }
+    }
+
+    (scale, scale)
 }
 
 impl OutputScaleFactor {
     pub(super) fn get(&self) -> f64 {
         match *self {
             Self::Output(o) => o as _,
-            Self::Fractional(f) => f,
+            Self::Preferred(f) | Self::Fractional(f) => f,
         }
     }
 }
 
-#[must_use]
-fn update_output_scale(
-    mut output_scale: hecs::QueryOne<&mut OutputScaleFactor>,
-    factor: OutputScaleFactor,
-) -> bool {
-    let Some(output_scale) = output_scale.get() else {
+// A preferred scale belongs to a surface. Never let it override output geometry
+// or carry a preference from a different monitor across an enter/leave pair.
+fn apply_surface_preference(world: &World, output: Entity, scale: f64, global_scale: f64) -> bool {
+    let Ok(data) = world.entity(output) else {
         return false;
     };
-
-    if matches!(output_scale, OutputScaleFactor::Fractional(..))
-        && matches!(factor, OutputScaleFactor::Output(..))
+    if data.has::<XdgOutputServer>() {
+        return false;
+    }
+    let Some(current) = data.get::<&TrueOutputScaleFactor>() else {
+        return false;
+    };
+    // Several outputs can advertise the same rounded wl_output.scale.
+    if current.0.get().ceil() != scale.ceil() {
+        return false;
+    }
+    drop(current);
+    if world
+        .query::<&TrueOutputScaleFactor>()
+        .iter()
+        .any(|(id, other)| id != output && other.0.get().ceil() == scale.ceil())
     {
         return false;
     }
-
-    if *output_scale != factor {
-        *output_scale = factor;
-        return true;
-    }
-
-    false
+    update_output_scale(
+        world.query_one(output).unwrap(),
+        OutputScaleFactor::Preferred(scale),
+        true,
+        global_scale,
+    )
 }
 
-enum OutputDimensionsSource {
+#[must_use]
+pub(super) fn update_output_scale(
+    mut output: hecs::QueryOne<(&mut OutputScaleFactor, &mut TrueOutputScaleFactor)>,
+    factor: OutputScaleFactor,
+    compositor_scaling: bool,
+    global_scale: f64,
+) -> bool {
+    let Some((output_scale, true_output_scale)) = output.get() else {
+        return false;
+    };
+
+    match (true_output_scale.0, factor) {
+        (
+            OutputScaleFactor::Fractional(_),
+            OutputScaleFactor::Output(_) | OutputScaleFactor::Preferred(_),
+        ) => return false,
+        (OutputScaleFactor::Preferred(scale), OutputScaleFactor::Output(integer))
+            if scale.ceil() == f64::from(integer) =>
+        {
+            return false;
+        }
+        _ => {}
+    }
+
+    let mut changed = false;
+    if true_output_scale.0 != factor {
+        true_output_scale.0 = factor;
+        changed = true;
+    }
+
+    let effective = if compositor_scaling {
+        OutputScaleFactor::Fractional(global_scale)
+    } else {
+        factor
+    };
+
+    if *output_scale != effective {
+        *output_scale = effective;
+        changed = true;
+    }
+
+    changed
+}
+
+#[derive(PartialEq)]
+pub(super) enum OutputDimensionsSource {
     // The data in this variant is the values needed for the wl_output.geometry event.
     Wl {
         physical_width: i32,
@@ -1056,12 +1308,87 @@ enum OutputDimensionsSource {
 }
 
 pub(super) struct OutputDimensions {
-    source: OutputDimensionsSource,
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-    rotated_90: bool,
+    pub(super) source: OutputDimensionsSource,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) width: i32,
+    pub(super) height: i32,
+    // logical_position and logical_size can arrive in either order. The position
+    // source alone cannot tell us whether width/height are already transformed.
+    pub(super) has_logical_size: bool,
+    pub(super) physical_mode_width: i32,
+    pub(super) physical_mode_height: i32,
+    pub(super) refresh: i32,
+    pub(super) mode_flags: WEnum<client::wl_output::Mode>,
+    pub(super) rotated_90: bool,
+}
+
+fn scaled_output_edge(edge: i64, scale: f64) -> i32 {
+    (edge as f64 * scale).round() as i32
+}
+
+impl OutputDimensions {
+    pub(super) fn x11_mode_size(
+        &self,
+        output: Entity,
+        state: &InnerServerState<impl X11Selection>,
+    ) -> (i32, i32) {
+        // Without xdg-output, wl_output.mode supplies the only extent available to Xwayland.
+        let native = (self.physical_mode_width, self.physical_mode_height);
+        if !state.compositor_scaling || state.world.get::<&XdgOutputServer>(output).is_ok() {
+            return native;
+        }
+        let Ok(scale) = state.world.get::<&TrueOutputScaleFactor>(output) else {
+            return native;
+        };
+        let scale = scale.0.get();
+        if scale <= 0.0 || scale == state.global_scale {
+            return native;
+        }
+
+        // The mode describes the panel's untransformed axes.
+        let mut x = i64::from(self.x) - i64::from(state.global_output_offset.x.value);
+        let mut y = i64::from(self.y) - i64::from(state.global_output_offset.y.value);
+        if self.rotated_90 {
+            std::mem::swap(&mut x, &mut y);
+        }
+        let extent = |start: i64, pixels: i32| {
+            let logical = (f64::from(pixels) / scale).round() as i64;
+            scaled_output_edge(start + logical, state.global_scale)
+                .saturating_sub(scaled_output_edge(start, state.global_scale))
+                .max(1)
+        };
+        (extent(x, native.0), extent(y, native.1))
+    }
+
+    pub(super) fn x11_logical_size(&self, scale: f64, origin: &GlobalOutputOffset) -> (i32, i32) {
+        if self.has_logical_size {
+            // xdg-output.logical_size is already in the transformed orientation.
+            // Round shared edges, not each output's extent independently.
+            let x = i64::from(self.x) - i64::from(origin.x.value);
+            let y = i64::from(self.y) - i64::from(origin.y.value);
+            let width = scaled_output_edge(x + i64::from(self.width), scale)
+                .saturating_sub(scaled_output_edge(x, scale));
+            let height = scaled_output_edge(y + i64::from(self.height), scale)
+                .saturating_sub(scaled_output_edge(y, scale));
+            (width, height)
+        } else if self.rotated_90 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
+    fn inferred_scale(&self) -> Option<f64> {
+        if !self.has_logical_size || self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+        // The longer axis minimizes rounding error and stays the same during rotation.
+        let physical = self.physical_mode_width.max(self.physical_mode_height);
+        let scale = f64::from(physical) / f64::from(self.width.max(self.height));
+        let units = (scale * 120.0).round();
+        (units > 0.0).then_some(units / 120.0)
+    }
 }
 
 impl Default for OutputDimensions {
@@ -1079,6 +1406,11 @@ impl Default for OutputDimensions {
             y: 0,
             width: 0,
             height: 0,
+            has_logical_size: false,
+            physical_mode_width: 0,
+            physical_mode_height: 0,
+            refresh: 60000,
+            mode_flags: WEnum::Value(client::wl_output::Mode::Current),
             rotated_90: false,
         }
     }
@@ -1130,6 +1462,11 @@ fn update_output_offset(
         );
     }
 
+    recalculate_x11_output_positions(
+        &mut state.world,
+        state.compositor_scaling,
+        state.global_scale,
+    );
     update_window_output_offsets(
         output,
         &state.global_output_offset,
@@ -1138,29 +1475,65 @@ fn update_output_offset(
     );
 }
 
-fn update_window_output_offsets(
+fn output_position(
+    output: Entity,
+    origin: &GlobalOutputOffset,
+    world: &World,
+) -> Option<WindowOutputOffset> {
+    let dimensions = world.get::<&OutputDimensions>(output).ok()?;
+    if let Ok(pos) = world.get::<&X11OutputPosition>(output) {
+        return Some(WindowOutputOffset { x: pos.x, y: pos.y });
+    }
+    Some(WindowOutputOffset {
+        x: dimensions.x.saturating_sub(origin.x.value),
+        y: dimensions.y.saturating_sub(origin.y.value),
+    })
+}
+
+pub(super) fn update_window_output_offsets(
     output: Entity,
     global_output_offset: &GlobalOutputOffset,
     world: &World,
     connection: &mut impl XConnection,
 ) {
-    let Ok(dimensions) = world.get::<&OutputDimensions>(output) else {
+    let Some(new_offset) = output_position(output, global_output_offset, world) else {
         return;
     };
-    let mut query = world.query::<(&x::Window, &mut WindowData, &OnOutput)>();
 
+    let mut updated_windows: Vec<x::Window> = vec![];
+    let mut query = world.query::<(&x::Window, &mut WindowData, &OnOutput)>();
     for (_, (window, data, _)) in query
         .into_iter()
         .filter(|(_, (_, _, on_output))| on_output.0 == output)
     {
-        data.update_output_offset(
-            *window,
-            WindowOutputOffset {
-                x: dimensions.x - global_output_offset.x.value,
-                y: dimensions.y - global_output_offset.y.value,
-            },
-            connection,
-        );
+        data.update_output_offset(*window, new_offset, connection);
+        updated_windows.push(*window);
+    }
+    drop(query);
+
+    // A new popup may not have received wl_surface.enter yet. Its actual
+    // xdg parent is not necessarily (or even usually) WM_TRANSIENT_FOR.
+    if !updated_windows.is_empty() {
+        let mut popup_query = world
+            .query::<(
+                &x::Window,
+                &mut WindowData,
+                &mut SurfaceScaleFactor,
+                &SurfaceRole,
+            )>()
+            .without::<&OnOutput>();
+        for (_, (window, data, scale, role)) in popup_query.iter() {
+            let SurfaceRole::Popup(Some(popup)) = role else {
+                continue;
+            };
+            if !updated_windows.contains(&popup.parent) {
+                continue;
+            }
+            data.update_output_offset(*window, new_offset, connection);
+            if let Ok(out_scale) = world.get::<&OutputScaleFactor>(output) {
+                scale.0 = out_scale.get();
+            }
+        }
     }
 }
 
@@ -1176,9 +1549,9 @@ pub(super) fn update_global_output_offset(
         return;
     };
 
-    let x = dimensions.x - global_output_offset.x.value;
-    let y = dimensions.y - global_output_offset.y.value;
-
+    let Some(position) = output_position(output, global_output_offset, world) else {
+        return;
+    };
     match &dimensions.source {
         OutputDimensionsSource::Wl {
             physical_width,
@@ -1189,8 +1562,8 @@ pub(super) fn update_global_output_offset(
             transform,
         } => {
             server.geometry(
-                x,
-                y,
+                position.x,
+                position.y,
                 *physical_width,
                 *physical_height,
                 convert_wenum(*subpixel),
@@ -1200,10 +1573,9 @@ pub(super) fn update_global_output_offset(
             );
         }
         OutputDimensionsSource::Xdg => {
-            entity
-                .get::<&XdgOutputServer>()
-                .unwrap()
-                .logical_position(x, y);
+            if let Some(xdg) = entity.get::<&XdgOutputServer>() {
+                xdg.logical_position(position.x, position.y);
+            }
         }
     }
 
@@ -1214,7 +1586,7 @@ pub(super) fn update_global_output_offset(
 }
 
 #[derive(Debug)]
-pub enum OutputEvent {
+pub(crate) enum OutputEvent {
     Wl(client::wl_output::Event),
     Xdg(zxdg_output_v1::Event),
 }
@@ -1233,14 +1605,52 @@ impl From<zxdg_output_v1::Event> for ObjectEvent {
 
 impl Event for OutputEvent {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        let Ok(output) = state.world.entity(target) else {
+            return;
+        };
+        if !output.has::<OutputDimensions>() {
+            return;
+        }
         match self {
-            OutputEvent::Xdg(event) => Self::xdg_event(event, target, state),
+            OutputEvent::Xdg(event) if output.has::<XdgOutputServer>() => {
+                Self::xdg_event(event, target, state)
+            }
+            OutputEvent::Xdg(_) => {}
             OutputEvent::Wl(event) => Self::wl_event(event, target, state),
         }
     }
 }
 
 impl OutputEvent {
+    // A mode change, a transform change or an xdg-output size change can
+    // complete the same output update. Handle all three event orders alike.
+    fn sync_xdg_size<C: XConnection>(target: Entity, state: &mut ServerState<C>) {
+        let scale = {
+            let Ok(dimensions) = state.world.get::<&OutputDimensions>(target) else {
+                return;
+            };
+            let Ok(xdg) = state.world.get::<&XdgOutputServer>(target) else {
+                return;
+            };
+            let (width, height) =
+                dimensions.x11_logical_size(state.global_scale, &state.global_output_offset);
+            if width > 0 && height > 0 {
+                xdg.logical_size(width, height);
+            }
+            dimensions.inferred_scale()
+        };
+
+        let Some(scale) = scale else { return };
+        if update_output_scale(
+            state.world.query_one(target).unwrap(),
+            OutputScaleFactor::Fractional(scale),
+            state.compositor_scaling,
+            state.global_scale,
+        ) {
+            state.updated_outputs.push(target);
+        }
+    }
+
     fn wl_event<C: XConnection>(
         event: client::wl_output::Event,
         target: Entity,
@@ -1272,19 +1682,21 @@ impl OutputEvent {
                     y,
                     state,
                 );
-                let global_output_offset = state.global_output_offset;
-
-                let Ok((output, dimensions, xdg)) = state.world.query_one_mut::<(
-                    &WlOutput,
-                    &mut OutputDimensions,
-                    Option<&XdgOutputServer>,
-                )>(target) else {
+                let Some(position) =
+                    output_position(target, &state.global_output_offset, &state.world)
+                else {
+                    return;
+                };
+                let Ok((output, dimensions)) = state
+                    .world
+                    .query_one_mut::<(&WlOutput, &mut OutputDimensions)>(target)
+                else {
                     return;
                 };
 
                 output.geometry(
-                    x - global_output_offset.x.value,
-                    y - global_output_offset.y.value,
+                    position.x,
+                    position.y,
                     physical_width,
                     physical_height,
                     convert_wenum(subpixel),
@@ -1301,13 +1713,12 @@ impl OutputEvent {
                             | client::wl_output::Transform::Flipped270
                     )
                 });
-                if let Some(xdg) = xdg {
-                    if dimensions.rotated_90 {
-                        xdg.logical_size(dimensions.height, dimensions.width);
-                    } else {
-                        xdg.logical_size(dimensions.width, dimensions.height);
-                    }
+                // A mode without xdg-output is rounded at both output edges.
+                if state.compositor_scaling && state.world.get::<&XdgOutputServer>(target).is_err()
+                {
+                    state.updated_outputs.push(target);
                 }
+                Self::sync_xdg_size(target, state);
             }
             Event::Mode {
                 flags,
@@ -1315,32 +1726,45 @@ impl OutputEvent {
                 height,
                 refresh,
             } => {
-                let Ok((output, dimensions, xdg)) = state.world.query_one_mut::<(
-                    &WlOutput,
-                    &mut OutputDimensions,
-                    Option<&XdgOutputServer>,
-                )>(target) else {
+                let Ok(mut query) = state
+                    .world
+                    .query_one::<(&WlOutput, &mut OutputDimensions)>(target)
+                else {
                     return;
                 };
 
-                if flags
+                let Some((output, dimensions)) = query.get() else {
+                    return;
+                };
+                let is_current = flags
                     .into_result()
-                    .is_ok_and(|f| f.contains(client::wl_output::Mode::Current))
-                {
-                    dimensions.width = width;
-                    dimensions.height = height;
+                    .is_ok_and(|f| f.contains(client::wl_output::Mode::Current));
+                if is_current {
+                    dimensions.physical_mode_width = width;
+                    dimensions.physical_mode_height = height;
+                    if !dimensions.has_logical_size {
+                        dimensions.width = width;
+                        dimensions.height = height;
+                    }
+                    dimensions.refresh = refresh;
+                    dimensions.mode_flags = convert_wenum(flags);
                     debug!("{} dimensions: {width}x{height}", output.id());
                 }
+                let (width, height) = if is_current {
+                    dimensions.x11_mode_size(target, &state.inner)
+                } else {
+                    (width, height)
+                };
                 output.mode(convert_wenum(flags), width, height, refresh);
-                if let Some(xdg) = xdg {
-                    if dimensions.rotated_90 {
-                        xdg.logical_size(dimensions.height, dimensions.width);
-                    } else {
-                        xdg.logical_size(dimensions.width, dimensions.height);
-                    }
+                drop(query);
+                if is_current {
+                    Self::sync_xdg_size(target, state);
                 }
             }
             Event::Scale { factor } => {
+                if factor <= 0 {
+                    return;
+                }
                 debug!(
                     "{} scale: {factor}",
                     state.world.get::<&WlOutput>(target).unwrap().id()
@@ -1348,11 +1772,18 @@ impl OutputEvent {
                 if update_output_scale(
                     state.world.query_one(target).unwrap(),
                     OutputScaleFactor::Output(factor),
+                    state.compositor_scaling,
+                    state.global_scale,
                 ) {
                     state.updated_outputs.push(target);
                 }
                 if state.fractional_scale.is_none() {
-                    state.world.get::<&WlOutput>(target).unwrap().scale(factor);
+                    let send_factor = if state.compositor_scaling { 1 } else { factor };
+                    state
+                        .world
+                        .get::<&WlOutput>(target)
+                        .unwrap()
+                        .scale(send_factor);
                 }
             }
             Event::Name { name } => {
@@ -1370,7 +1801,7 @@ impl OutputEvent {
                 else {
                     return;
                 };
-                if let Some(xdg) = xdg {
+                if let Some(xdg) = xdg.filter(|xdg| xdg.version() < 3) {
                     xdg.done();
                 }
                 output.done();
@@ -1394,29 +1825,31 @@ impl OutputEvent {
         match event {
             Event::LogicalPosition { x, y } => {
                 update_output_offset(target, OutputDimensionsSource::Xdg, x, y, state);
-                if !state.global_offset_updated {
-                    state
-                        .world
-                        .get::<&XdgOutputServer>(target)
-                        .unwrap()
-                        .logical_position(
-                            x - state.global_output_offset.x.value,
-                            y - state.global_output_offset.y.value,
-                        );
+                if state.compositor_scaling {
+                    state.updated_outputs.push(target);
+                }
+                if !state.global_offset_updated
+                    && let Some(position) =
+                        output_position(target, &state.global_output_offset, &state.world)
+                    && let Ok(xdg) = state.world.get::<&XdgOutputServer>(target)
+                {
+                    xdg.logical_position(position.x, position.y);
                 }
             }
-            Event::LogicalSize { .. } => {
-                let Ok((xdg, dimensions)) = state
-                    .world
-                    .query_one_mut::<(&XdgOutputServer, &OutputDimensions)>(target)
-                else {
-                    return;
-                };
-                if dimensions.rotated_90 {
-                    xdg.logical_size(dimensions.height, dimensions.width);
-                } else {
-                    xdg.logical_size(dimensions.width, dimensions.height);
+            Event::LogicalSize { width, height } => {
+                // In legacy mode Xwayland expects the transformed physical mode.
+                if state.compositor_scaling {
+                    let Ok(mut dimensions) = state.world.get::<&mut OutputDimensions>(target)
+                    else {
+                        return;
+                    };
+                    dimensions.has_logical_size = true;
+                    dimensions.width = width;
+                    dimensions.height = height;
+                    drop(dimensions);
+                    state.updated_outputs.push(target);
                 }
+                Self::sync_xdg_size(target, state);
             }
             _ => simple_event_shunt! {
                 state.world.get::<&XdgOutputServer>(target).unwrap(),
@@ -1627,8 +2060,9 @@ impl Event for zwp_tablet_tool_v2::Event {
                         warn!("tablet tool proximity_in failed: stale surface");
                         return;
                     };
-                    let (surface, scale, window) = query.get().unwrap();
-                    cmd.insert(target, (*scale,));
+                    let s_entity = surface.data().copied().unwrap();
+                    let (surface, _, window) = query.get().unwrap();
+                    cmd.insert(target, (CurrentSurface::Xwayland(s_entity),));
 
                     let Some(s_tablet) =
                         tablet
@@ -1651,24 +2085,39 @@ impl Event for zwp_tablet_tool_v2::Event {
                 cmd.run_on(&mut state.world);
             }
             Self::Motion { x, y } => {
-                let (tool, scale) = state
+                let scales = state
                     .world
-                    .query_one_mut::<(&TabletToolServer, Option<&SurfaceScaleFactor>)>(target)
-                    .unwrap();
-                let scale = scale.map(|s| s.0).unwrap_or(1.0);
-                tool.motion(x * scale, y * scale);
+                    .get::<&CurrentSurface>(target)
+                    .ok()
+                    .and_then(|surf| match &*surf {
+                        CurrentSurface::Xwayland(e) => {
+                            Some(get_surface_input_scales(&state.world, *e))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or((1.0, 1.0));
+                let tool = state.world.get::<&TabletToolServer>(target).unwrap();
+                tool.motion(x * scales.0, y * scales.1);
             }
-            _ => {
+            Self::ProximityOut => {
+                let mut cmd = CommandBuffer::new();
+                cmd.remove_one::<CurrentSurface>(target);
+                {
+                    let tool = state.world.get::<&TabletToolServer>(target).unwrap();
+                    tool.proximity_out();
+                }
+                cmd.run_on(&mut state.world);
+            }
+            other => {
                 let tool = state.world.get::<&TabletToolServer>(target).unwrap();
                 simple_event_shunt! {
-                    tool, self => [
+                    tool, other: zwp_tablet_tool_v2::Event => [
                         Type { |tool_type| convert_wenum(tool_type) },
                         HardwareSerial { hardware_serial_hi, hardware_serial_lo },
                         HardwareIdWacom { hardware_id_hi, hardware_id_lo },
                         Capability { |capability| convert_wenum(capability) },
                         Done,
                         Removed,
-                        ProximityOut,
                         Down { serial },
                         Up,
                         Distance { distance },
