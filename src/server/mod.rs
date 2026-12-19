@@ -1,6 +1,7 @@
 mod clientside;
 mod decoration;
 mod dispatch;
+pub(crate) mod dnd;
 mod event;
 pub(crate) mod selection;
 #[cfg(test)]
@@ -492,6 +493,7 @@ pub struct InnerServerState<S: X11Selection> {
     updated_outputs: Vec<Entity>,
     new_scale: Option<f64>,
     current_scale: f64,
+    dnd_surface: Option<Entity>,
 }
 
 impl<S: X11Selection> ServerState<NoConnection<S>> {
@@ -601,6 +603,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             updated_outputs: Vec::new(),
             new_scale: None,
             current_scale: 1.0,
+            dnd_surface: None,
             decoration_manager,
             world,
         };
