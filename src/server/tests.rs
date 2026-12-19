@@ -1217,6 +1217,36 @@ fn last_activated_toplevel_is_focused() {
 }
 
 #[test]
+fn unmapped_popup_does_not_follow_old_output() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    let (_, output) = f.new_output(500, 100);
+    let parent = Window::new(1);
+    let (_, parent_id) = f.create_toplevel(&comp, parent);
+    f.testwl.move_surface_to_output(parent_id, &output);
+    f.run();
+
+    let popup = Window::new(2);
+    let (surface, popup_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(popup, parent, parent_id).x(510).y(110),
+    );
+    f.testwl.move_surface_to_output(popup_id, &output);
+    f.run();
+    f.satellite.unmap_window(popup);
+    surface.obj.destroy();
+    f.run();
+
+    let before = f.connection().window(popup).dims;
+    f.testwl.move_output(&output, 700, 150);
+    f.run();
+    f.run();
+
+    assert_eq!(f.connection().window(parent).dims.x, 700);
+    assert_eq!(f.connection().window(popup).dims, before);
+}
+
+#[test]
 fn popup_window_changes_surface() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     let t_win = Window::new(1);

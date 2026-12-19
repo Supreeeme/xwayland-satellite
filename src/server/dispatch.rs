@@ -160,6 +160,7 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 let (viewport, fractional) = query.get().unwrap();
                 viewport.destroy();
 
+                cmd.remove_one::<OnOutput>(*entity);
                 cmd.remove::<event::SurfaceBundle>(*entity);
                 if let Some(f) = fractional {
                     f.destroy();
