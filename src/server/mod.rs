@@ -1550,7 +1550,6 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
 
         if let Some(parent) = window.attrs.transient_for {
-            // TODO: handle transient_for window not being mapped/not a toplevel
             'b: {
                 let Some(parent_id) = self.windows.get(&parent).copied() else {
                     warn!(
@@ -1561,7 +1560,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                     break 'b;
                 };
 
-                let role = self.world.get::<&SurfaceRole>(parent_id);
+                let mut role = self.world.get::<&SurfaceRole>(parent_id);
+                if !matches!(role.as_deref(), Ok(SurfaceRole::Toplevel(Some(_))))
+                    && let Some(id) = self.group_parent(parent)
+                {
+                    role = self.world.get::<&SurfaceRole>(id);
+                }
                 let Ok(SurfaceRole::Toplevel(Some(parent_toplevel))) = role.as_deref() else {
                     warn!("Window {parent:?} was not an active toplevel, not setting as parent");
                     break 'b;
@@ -1614,6 +1618,30 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
 
         data
+    }
+
+    /// Finds a parent for a window that is transient for an unmapped group leader:
+    /// the group's focused toplevel, or else its only non-transient one.
+    fn group_parent(&self, leader: x::Window) -> Option<Entity> {
+        let mut query = self
+            .world
+            .query::<(&x::Window, &WindowData, &SurfaceRole)>();
+        let mut main_windows = Vec::new();
+        for (id, (window, data, role)) in query.iter() {
+            if data.attrs.group != Some(leader) || !matches!(role, SurfaceRole::Toplevel(Some(_))) {
+                continue;
+            }
+            if self.last_focused_toplevel == Some(*window) {
+                return Some(id);
+            }
+            if data.attrs.transient_for.is_none() {
+                main_windows.push(id);
+            }
+        }
+        match main_windows[..] {
+            [id] => Some(id),
+            _ => None,
+        }
     }
 
     fn create_popup(&mut self, entity: Entity, xdg: XdgSurface, parent: x::Window) -> PopupData {

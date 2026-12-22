@@ -2644,3 +2644,29 @@ fn focus_data_unmapped_window() {
     f.wait_and_dispatch();
     assert!(conn.is_alive());
 }
+
+#[test]
+fn dialog_transient_for_unmapped_leader() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+
+    let leader = conn.new_window(conn.root, 0, 0, 1, 1, false);
+    let main = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    let dialog = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    for window in [main, dialog] {
+        // WindowGroupHint
+        let hints = [1 << 6, 0, 0, 0, 0, 0, 0, 0, leader.resource_id()];
+        conn.set_property(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, &hints);
+    }
+    conn.set_property(dialog, x::ATOM_WINDOW, conn.atoms.transient_for, &[leader]);
+
+    let main_surface = f.map_as_toplevel(&mut conn, main);
+    let dialog_surface = f.map_as_toplevel(&mut conn, dialog);
+
+    let main_data = f.testwl.get_surface_data(main_surface).unwrap();
+    let dialog_data = f.testwl.get_surface_data(dialog_surface).unwrap();
+    assert_eq!(
+        dialog_data.toplevel().parent.as_ref(),
+        Some(&main_data.toplevel().toplevel)
+    );
+}
