@@ -111,6 +111,9 @@ pub struct XState {
     selection_state: SelectionState,
     settings: Settings,
     max_req_bytes: usize,
+    /// The contents of `_NET_CLIENT_LIST`: the mapped windows that are not
+    /// override-redirect, in the order they were mapped.
+    client_list: Vec<x::Window>,
 }
 
 impl XState {
@@ -231,6 +234,7 @@ impl XState {
             selection_state,
             settings,
             max_req_bytes,
+            client_list: Vec::new(),
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
@@ -266,6 +270,10 @@ impl XState {
             .unwrap();
     }
 
+    fn publish_client_list(&self) {
+        self.set_root_property(self.atoms.client_list, x::ATOM_WINDOW, &self.client_list);
+    }
+
     fn create_ewmh_window(&mut self) {
         self.connection
             .send_and_check_request(&x::CreateWindow {
@@ -285,11 +293,13 @@ impl XState {
 
         self.set_root_property(self.atoms.wm_check, x::ATOM_WINDOW, &[self.wm_window]);
         self.set_root_property(self.atoms.active_win, x::ATOM_WINDOW, &[x::Window::none()]);
+        self.publish_client_list();
         self.set_root_property(
             self.atoms.supported,
             x::ATOM_ATOM,
             &[
                 self.atoms.active_win,
+                self.atoms.client_list,
                 self.atoms.motif_wm_hints,
                 self.atoms.net_wm_state,
                 self.atoms.wm_fullscreen,
@@ -426,6 +436,10 @@ impl XState {
                             data: &[WmState::Normal as u32, x::Window::none().resource_id()],
                         }
                     ));
+                    if !e.override_redirect() {
+                        self.client_list.push(e.window());
+                        self.publish_client_list();
+                    }
                 }
                 xcb::Event::X(x::Event::ConfigureNotify(e)) => {
                     server_state.reconfigure_window(e);
@@ -433,6 +447,10 @@ impl XState {
                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
                     trace!("unmap event: {:?}", e.event());
                     server_state.unmap_window(e.window());
+                    if let Some(index) = self.client_list.iter().position(|w| *w == e.window()) {
+                        self.client_list.remove(index);
+                        self.publish_client_list();
+                    }
                     let active_win = self
                         .connection
                         .wait_for_reply(self.get_property_cookie(

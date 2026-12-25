@@ -349,6 +349,7 @@ xcb::atoms_struct! {
     struct Atoms {
         wm_protocols => b"WM_PROTOCOLS",
         net_active_window => b"_NET_ACTIVE_WINDOW",
+        net_client_list => b"_NET_CLIENT_LIST",
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
@@ -543,6 +544,21 @@ impl Connection {
         R::Cookie: xcb::CookieWithReplyChecked,
     {
         self.wait_for_reply(self.send_request(req)).unwrap()
+    }
+
+    /// The contents of a root window property that lists windows.
+    #[track_caller]
+    fn get_root_windows(&self, property: x::Atom) -> Vec<x::Window> {
+        self.get_reply(&x::GetProperty {
+            delete: false,
+            window: self.root,
+            property,
+            r#type: x::ATOM_WINDOW,
+            long_offset: 0,
+            long_length: 10,
+        })
+        .value()
+        .to_vec()
     }
 
     #[track_caller]
@@ -1061,6 +1077,45 @@ fn input_focus() {
     check_focus(x::WINDOW_NONE);
 
     f.wm_delete_window(&mut connection, win1, surface1);
+}
+
+#[test]
+fn client_list() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let client_list =
+        |connection: &Connection| connection.get_root_windows(connection.atoms.net_client_list);
+    assert!(client_list(&connection).is_empty());
+
+    // In mapping order, not creation order.
+    let second = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let first = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    f.map_as_toplevel(&mut connection, first);
+    f.map_as_toplevel(&mut connection, second);
+    assert_eq!(client_list(&connection), [first, second]);
+
+    // Neither override-redirect windows nor children of other windows.
+    let menu = connection.new_window(connection.root, 0, 0, 20, 20, true);
+    let child = connection.new_window(first, 0, 0, 10, 10, false);
+    connection.map_window(menu);
+    connection.map_window(child);
+    f.wait_and_dispatch();
+    assert_eq!(client_list(&connection), [first, second]);
+
+    connection
+        .send_and_check_request(&x::ReparentWindow {
+            window: second,
+            parent: first,
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+    assert_eq!(client_list(&connection), [first]);
+
+    connection.destroy_window(first);
+    f.wait_and_dispatch();
+    assert!(client_list(&connection).is_empty());
 }
 
 #[test]
