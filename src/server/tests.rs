@@ -119,22 +119,26 @@ struct Compositor {
 }
 
 impl Compositor {
-    fn create_surface(&self) -> (TestObject<WlBuffer>, TestObject<WlSurface>) {
+    fn create_buffer(&self, width: i32, height: i32, format: Format) -> TestObject<WlBuffer> {
         let fd = unsafe { BorrowedFd::borrow_raw(0) };
         let pool = TestObject::<WlShmPool>::from_request(
             &self.shm.obj,
             Req::<WlShm>::CreatePool { fd, size: 1024 },
         );
-        let buffer = TestObject::<WlBuffer>::from_request(
+        TestObject::<WlBuffer>::from_request(
             &pool.obj,
             Req::<WlShmPool>::CreateBuffer {
                 offset: 0,
-                width: 10,
-                height: 10,
+                width,
+                height,
                 stride: 1,
-                format: WEnum::Value(Format::Xrgb8888A8),
+                format: WEnum::Value(format),
             },
-        );
+        )
+    }
+
+    fn create_surface(&self) -> (TestObject<WlBuffer>, TestObject<WlSurface>) {
+        let buffer = self.create_buffer(10, 10, Format::Xrgb8888A8);
         let surface = TestObject::<WlSurface>::from_request(
             &self.compositor.obj,
             Req::<WlCompositor>::CreateSurface {},
@@ -148,6 +152,52 @@ impl Compositor {
             .unwrap();
 
         (buffer, surface)
+    }
+
+    /// A new surface set as the cursor of `pointer`; see [`Self::set_cursor_on`].
+    fn set_cursor(
+        &self,
+        pointer: &TestObject<WlPointer>,
+        width: i32,
+        height: i32,
+        hotspot: (i32, i32),
+    ) -> TestObject<WlSurface> {
+        let surface = TestObject::<WlSurface>::from_request(
+            &self.compositor.obj,
+            Req::<WlCompositor>::CreateSurface {},
+        );
+        self.set_cursor_on(pointer, &surface, width, height, hotspot);
+        surface
+    }
+
+    /// Set `surface` as the cursor of `pointer` with the given hotspot (in X
+    /// pixels), then attach a `width`x`height` shm buffer and commit, in the
+    /// order Xwayland sends these requests.
+    fn set_cursor_on(
+        &self,
+        pointer: &TestObject<WlPointer>,
+        surface: &TestObject<WlSurface>,
+        width: i32,
+        height: i32,
+        hotspot: (i32, i32),
+    ) {
+        let buffer = self.create_buffer(width, height, Format::Argb8888);
+        pointer
+            .send_request(Req::<WlPointer>::SetCursor {
+                serial: 0,
+                surface: Some(surface.obj.clone()),
+                hotspot_x: hotspot.0,
+                hotspot_y: hotspot.1,
+            })
+            .unwrap();
+        surface
+            .send_request(Req::<WlSurface>::Attach {
+                buffer: Some(buffer.obj.clone()),
+                x: 0,
+                y: 0,
+            })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit).unwrap();
     }
 }
 
@@ -3358,3 +3408,282 @@ fn decorations_max_height_int_max() {
 /// See Pointer::handle_event for an explanation.
 #[test]
 fn popup_pointer_motion_workaround() {}
+
+fn cursor_viewport(f: &TestFixture<FakeXConnection>) -> (i32, i32) {
+    let id = f
+        .testwl
+        .last_created_surface_id()
+        .expect("cursor surface was not created");
+    let data = f
+        .testwl
+        .get_surface_data(id)
+        .expect("missing cursor surface");
+    let viewport = data
+        .viewport
+        .as_ref()
+        .expect("cursor surface has no viewport");
+    (viewport.width, viewport.height)
+}
+
+/// Change the scale of the first output.
+fn set_scale(f: &mut TestFixture<FakeXConnection>, scale: i32) {
+    let output = f.testwl.get_output("WL-1").unwrap();
+    output.scale(scale);
+    output.done();
+    f.run();
+    f.run();
+}
+
+fn scaled_cursor_fixture() -> (
+    TestFixture<FakeXConnection>,
+    Compositor,
+    TestObject<WlPointer>,
+) {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    f.new_output(0, 0);
+    set_scale(&mut f, 2);
+    (f, comp, pointer)
+}
+
+// X clients that follow Xft.dpi draw cursors at the same scale as their
+// windows, so a 2x cursor image on a 2x output is shown at the nominal
+// logical size and its hotspot is halved too.
+#[test]
+fn scaled_output_cursor_is_shown_at_logical_size() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    let base = super::event::cursor_base_size();
+
+    comp.set_cursor(&pointer, base * 2, base * 2, (10, 21));
+    f.run();
+
+    assert_eq!(cursor_viewport(&f), (base, base));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((5, 11)));
+}
+
+// A client that ignores the DPI (e.g. the self-drawn part of the Unity editor)
+// sends a nominal-size image. Halving it would make it tiny, so it is left
+// alone, and the hotspot forwarded before the image was known is re-sent.
+#[test]
+fn scaled_output_nominal_size_cursor_is_left_alone() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    let base = super::event::cursor_base_size();
+
+    comp.set_cursor(&pointer, base, base, (10, 21));
+    f.run();
+
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 21)));
+}
+
+// Both kinds of cursor can alternate on one surface (Xwayland reuses it), and
+// each image gets its own factor.
+#[test]
+fn scaled_output_cursor_factor_follows_each_image() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    let base = super::event::cursor_base_size();
+
+    let surface = comp.set_cursor(&pointer, base, base, (10, 20));
+    f.run();
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 20)));
+
+    comp.set_cursor_on(&pointer, &surface, base * 2, base * 2, (10, 20));
+    f.run();
+    assert_eq!(cursor_viewport(&f), (base, base));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((5, 10)));
+
+    comp.set_cursor_on(&pointer, &surface, base, base, (10, 20));
+    f.run();
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 20)));
+}
+
+#[test]
+fn stationary_cursor_follows_scale_changes() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    let base = super::event::cursor_base_size();
+    comp.set_cursor(&pointer, base * 2, base * 2, (10, 21));
+    f.run();
+    let id = f.testwl.last_created_surface_id().unwrap();
+    let commits = f.testwl.get_surface_data(id).unwrap().commits;
+
+    // No new set_cursor, buffer or commit from Xwayland.
+    set_scale(&mut f, 1);
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 21)));
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().commits, commits + 1);
+
+    set_scale(&mut f, 2);
+    assert_eq!(cursor_viewport(&f), (base, base));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((5, 11)));
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().commits, commits + 2);
+}
+
+// Fractional scales use the same factor X is given through Xft.dpi, rounding
+// the logical size to whole pixels.
+#[test]
+fn fractional_scale_cursor_is_shown_at_logical_size() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let (_, output) = f.new_output(0, 0);
+    let window = Window::new(1);
+    let (_, surface_id) = f.create_toplevel(&comp, window);
+    let fractional = f
+        .testwl
+        .get_surface_data(surface_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .cloned()
+        .expect("No fractional scale for surface");
+    fractional.preferred_scale(180); // 1.5 scale
+    f.testwl.move_surface_to_output(surface_id, &output);
+    f.run();
+    f.run();
+
+    let base = super::event::cursor_base_size();
+    let size = (base as f64 * 1.5) as i32;
+    comp.set_cursor(&pointer, size, size, (9, 3));
+    f.run();
+
+    assert_eq!(cursor_viewport(&f), (base, base));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((6, 2)));
+}
+
+// Without scaling the cursor passes through untouched.
+#[test]
+fn unscaled_cursor_is_left_alone() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    f.new_output(0, 0);
+    f.run();
+
+    comp.set_cursor(&pointer, 48, 48, (10, 21));
+    f.run();
+
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 21)));
+}
+
+#[test]
+fn cursor_factor_picks_the_size_closer_to_nominal() {
+    use super::event::{BufferSize, CursorSurface};
+    let size = |px| BufferSize {
+        width: px,
+        height: px,
+    };
+    // Nominal size: left alone. DPI-scaled size: divided.
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(24)), 1.0);
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(48)), 2.0);
+    assert_eq!(CursorSurface::factor_for(1.8, 24, size(24)), 1.0);
+    // 24 × 1.8 ≈ 43, which themes round to their 40 or 48 px images.
+    assert_eq!(CursorSurface::factor_for(1.8, 24, size(40)), 1.8);
+    assert_eq!(CursorSurface::factor_for(1.8, 24, size(48)), 1.8);
+    // The boundary is the geometric midpoint, 24 × √2 ≈ 34 at 2x.
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(32)), 1.0);
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(36)), 2.0);
+    // Nothing to do at 1x or without an image.
+    assert_eq!(CursorSurface::factor_for(1.0, 24, size(48)), 1.0);
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(0)), 1.0);
+}
+
+fn tablet_tool(f: &mut TestFixture<FakeXConnection>, comp: &Compositor) -> ZwpTabletToolV2 {
+    let seat = TestObject::<ZwpTabletSeatV2>::from_request(
+        &comp.tablet_man.obj,
+        zwp_tablet_manager_v2::Request::GetTabletSeat {
+            seat: comp.seat.obj.clone(),
+        },
+    );
+    for _ in 0..4 {
+        f.run();
+    }
+    let mut events = seat.data.events.lock().unwrap();
+    events
+        .drain(..)
+        .find_map(|event| match event {
+            zwp_tablet_seat_v2::Event::ToolAdded { id } => Some(id),
+            _ => None,
+        })
+        .expect("Didn't get tool")
+}
+
+fn set_tool_cursor(tool: &ZwpTabletToolV2, surface: Option<&WlSurface>, hotspot: (i32, i32)) {
+    tool.send_request(zwp_tablet_tool_v2::Request::SetCursor {
+        serial: 0,
+        surface: surface.cloned(),
+        hotspot_x: hotspot.0,
+        hotspot_y: hotspot.1,
+    })
+    .unwrap();
+}
+
+#[test]
+fn tablet_cursor_follows_scale_changes_until_hidden() {
+    let (mut f, comp, _pointer) = scaled_cursor_fixture();
+    let tool = tablet_tool(&mut f, &comp);
+    let base = super::event::cursor_base_size();
+    let surface = TestObject::<WlSurface>::from_request(
+        &comp.compositor.obj,
+        Req::<WlCompositor>::CreateSurface {},
+    );
+    let buffer = comp.create_buffer(base * 2, base * 2, Format::Argb8888);
+    set_tool_cursor(&tool, Some(&surface.obj), (10, 20));
+    surface
+        .send_request(Req::<WlSurface>::Attach {
+            buffer: Some(buffer.obj.clone()),
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit).unwrap();
+    f.run();
+    assert_eq!(f.testwl.tablet_cursors().last().unwrap().1, (5, 10));
+    assert_eq!(cursor_viewport(&f), (base, base));
+
+    set_scale(&mut f, 1);
+    assert_eq!(f.testwl.tablet_cursors().last().unwrap().1, (10, 20));
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+
+    // Neither a hidden cursor nor a removed tool comes back.
+    set_tool_cursor(&tool, None, (0, 0));
+    f.run();
+    let requests = f.testwl.tablet_cursors().len();
+    assert_eq!(
+        f.testwl.tablet_cursors()[requests - 1].0,
+        testwl::PointerCursorRequest::Hidden
+    );
+    set_scale(&mut f, 2);
+    tool.send_request(zwp_tablet_tool_v2::Request::Destroy)
+        .unwrap();
+    f.run();
+    set_scale(&mut f, 1);
+    assert_eq!(f.testwl.tablet_cursors().len(), requests);
+}
+
+#[test]
+fn hidden_pointer_cursor_stays_hidden_after_scale_change() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    comp.set_cursor(&pointer, 48, 48, (10, 20));
+    f.run();
+    pointer
+        .send_request(Req::<WlPointer>::SetCursor {
+            serial: 0,
+            surface: None,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        })
+        .unwrap();
+    f.run();
+    set_scale(&mut f, 1);
+    assert_eq!(
+        f.testwl.pointer_cursor(),
+        Some(testwl::PointerCursorRequest::Hidden)
+    );
+}

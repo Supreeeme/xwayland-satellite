@@ -108,6 +108,7 @@ pub struct Viewport {
 pub struct SurfaceData {
     pub surface: WlSurface,
     pub buffer: Option<WlBuffer>,
+    pub commits: usize,
     pub last_damage: Option<BufferDamage>,
     pub role: Option<SurfaceRole>,
     pub last_enter_serial: Option<u32>,
@@ -255,6 +256,15 @@ pub struct LockedPointer {
 struct PointerState {
     pointer: WlPointer,
     locked: Option<LockedPointer>,
+    cursor_hotspot: Option<(i32, i32)>,
+    cursor: Option<PointerCursorRequest>,
+}
+
+/// The last cursor request for a pointer or tablet tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PointerCursorRequest {
+    Hidden,
+    Surface(SurfaceId),
 }
 
 struct State {
@@ -275,6 +285,7 @@ struct State {
     touch: Option<WlTouch>,
     tablet: Option<ZwpTabletV2>,
     tablet_tool: Option<ZwpTabletToolV2>,
+    tablet_cursors: Vec<(PointerCursorRequest, (i32, i32))>,
     configure_serial: u32,
     clipboard: Option<WlDataSource>,
     primary: Option<ZwpPrimarySelectionSourceV1>,
@@ -307,6 +318,7 @@ impl Default for State {
             touch: None,
             tablet: None,
             tablet_tool: None,
+            tablet_cursors: Vec::new(),
             configure_serial: 0,
             clipboard: None,
             primary: None,
@@ -660,6 +672,23 @@ impl Server {
     #[track_caller]
     pub fn pointer(&self) -> &WlPointer {
         self.state.pointer.as_ref().map(|p| &p.pointer).unwrap()
+    }
+
+    /// The last cursor request for the pointer.
+    #[track_caller]
+    pub fn pointer_cursor(&self) -> Option<PointerCursorRequest> {
+        self.state.pointer.as_ref().unwrap().cursor.clone()
+    }
+
+    /// Every cursor requested for the tablet tool, with its hotspot.
+    pub fn tablet_cursors(&self) -> &[(PointerCursorRequest, (i32, i32))] {
+        &self.state.tablet_cursors
+    }
+
+    /// Hotspot of the last `wl_pointer.set_cursor` request.
+    #[track_caller]
+    pub fn cursor_hotspot(&self) -> Option<(i32, i32)> {
+        self.state.pointer.as_ref().unwrap().cursor_hotspot
     }
 
     #[track_caller]
@@ -1064,7 +1093,35 @@ macro_rules! unhandled {
 
 unhandled!(ZwpTabletSeatV2);
 unhandled!(ZwpTabletV2);
-unhandled!(ZwpTabletToolV2);
+
+impl Dispatch<ZwpTabletToolV2, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZwpTabletToolV2,
+        request: <ZwpTabletToolV2 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_tablet_tool_v2::Request::SetCursor {
+                surface,
+                hotspot_x,
+                hotspot_y,
+                ..
+            } => state.tablet_cursors.push((
+                surface.map_or(PointerCursorRequest::Hidden, |surface| {
+                    PointerCursorRequest::Surface(SurfaceId::from(&surface))
+                }),
+                (hotspot_x, hotspot_y),
+            )),
+            zwp_tablet_tool_v2::Request::Destroy => {}
+            other => todo!("unhandled tablet tool request: {other:?}"),
+        }
+    }
+}
+
 unhandled!(ZwpTabletPadV2);
 unhandled!(ZwpTabletPadGroupV2);
 unhandled!(ZwpTabletPadRingV2);
@@ -1395,6 +1452,8 @@ impl Dispatch<WlSeat, ()> for State {
                 state.pointer = Some(PointerState {
                     pointer: data_init.init(id, ()),
                     locked: None,
+                    cursor_hotspot: None,
+                    cursor: None,
                 });
             }
             wl_seat::Request::GetKeyboard { id } => {
@@ -1423,7 +1482,19 @@ impl Dispatch<WlPointer, ()> for State {
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
-            wl_pointer::Request::SetCursor { surface, .. } => {
+            wl_pointer::Request::SetCursor {
+                surface,
+                hotspot_x,
+                hotspot_y,
+                ..
+            } => {
+                if let Some(pointer) = state.pointer.as_mut() {
+                    pointer.cursor_hotspot = Some((hotspot_x, hotspot_y));
+                    pointer.cursor = Some(match &surface {
+                        Some(surface) => PointerCursorRequest::Surface(SurfaceId::from(surface)),
+                        None => PointerCursorRequest::Hidden,
+                    });
+                }
                 if let Some(surface) = surface {
                     let data = state.surfaces.get_mut(&SurfaceId::from(&surface)).unwrap();
 
@@ -1934,6 +2005,7 @@ impl Dispatch<WlCompositor, ()> for State {
                     SurfaceData {
                         surface,
                         buffer: None,
+                        commits: 0,
                         last_damage: None,
                         role: None,
                         last_enter_serial: None,
@@ -2021,7 +2093,7 @@ impl Dispatch<WlSurface, ()> for State {
                     height,
                 });
             }
-            Commit => {}
+            Commit => data.commits += 1,
             Destroy => {
                 let id = SurfaceId(resource.id().protocol_id());
                 if let Some(kb) = state

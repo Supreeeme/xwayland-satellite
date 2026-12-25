@@ -739,6 +739,7 @@ impl<C: XConnection> ServerState<C> {
                 debug!("Using new scale {scale}");
                 self.new_scale = Some(scale);
                 self.current_scale = scale;
+                self.rescale_cursors();
             }
         }
 

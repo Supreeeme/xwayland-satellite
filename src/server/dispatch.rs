@@ -65,6 +65,99 @@ use wayland_server::{
     },
 };
 
+/// The cursor surface last set on a pointer or tablet tool, so a scale change
+/// cannot restore a hidden or replaced cursor.
+struct CurrentCursor(Option<Entity>);
+
+impl<S: X11Selection> InnerServerState<S> {
+    /// Record that Xwayland uses `surface` as a cursor image and return the
+    /// hotspot to forward, in logical coordinates.
+    ///
+    /// The image is not attached yet (Xwayland attaches it right after
+    /// `set_cursor`), so this uses the factor the surface's last image needed;
+    /// `WlSurface::Commit` corrects it once the new image's size is known.
+    fn mark_cursor_surface(
+        &mut self,
+        surface: Option<Entity>,
+        owner: Entity,
+        serial: u32,
+        hotspot: (i32, i32),
+    ) -> (i32, i32) {
+        self.world
+            .insert_one(owner, CurrentCursor(surface))
+            .unwrap();
+        let Some(surface) = surface else {
+            return hotspot;
+        };
+        if let Ok(mut cursor) = self.world.get::<&mut event::CursorSurface>(surface) {
+            cursor.owner = owner;
+            cursor.serial = serial;
+            cursor.hotspot = hotspot;
+            return cursor.logical_hotspot();
+        }
+        let cursor = event::CursorSurface {
+            size: None,
+            owner,
+            serial,
+            hotspot,
+            factor: self.current_scale,
+        };
+        self.world.insert_one(surface, cursor).unwrap();
+        cursor.logical_hotspot()
+    }
+
+    /// Xwayland need not resend a stationary cursor when the X11 scale changes.
+    pub(super) fn rescale_cursors(&self) {
+        for (surface, (cursor, client)) in self
+            .world
+            .query::<(&mut event::CursorSurface, &client::wl_surface::WlSurface)>()
+            .iter()
+        {
+            if cursor.size.is_none() {
+                continue;
+            }
+            let factor = cursor.image_factor(self.current_scale);
+            if cursor.factor != factor {
+                self.update_cursor_image(surface, cursor, factor);
+                client.commit();
+            }
+        }
+    }
+
+    /// A new image and a change of X11 scale both affect the viewport and hotspot.
+    fn update_cursor_image(&self, surface: Entity, cursor: &mut event::CursorSurface, factor: f64) {
+        let sent_hotspot = cursor.logical_hotspot();
+        cursor.factor = factor;
+        let viewport = self.world.get::<&WpViewport>(surface).unwrap();
+        let (width, height) = cursor.destination();
+        viewport.set_destination(width, height);
+
+        let hotspot = cursor.logical_hotspot();
+        let is_current = self
+            .world
+            .get::<&CurrentCursor>(cursor.owner)
+            .is_ok_and(|current| current.0 == Some(surface));
+        if hotspot == sent_hotspot || !is_current {
+            return;
+        }
+        let c_surface = self
+            .world
+            .get::<&client::wl_surface::WlSurface>(surface)
+            .unwrap();
+        if let Ok(pointer) = self
+            .world
+            .get::<&client::wl_pointer::WlPointer>(cursor.owner)
+        {
+            pointer.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
+        } else if let Ok(tool) = self
+            .world
+            .get::<&c_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2>(cursor.owner)
+        {
+            tool.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
+        }
+    }
+}
+
 // noop
 impl<S: X11Selection> Dispatch<WlCallback, ()> for InnerServerState<S> {
     fn request(
@@ -103,6 +196,12 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 if buffer.is_none() {
                     trace!("xwayland attached null buffer to {client:?}");
                 }
+                if let Some(mut cursor) = data.get::<&mut event::CursorSurface>() {
+                    cursor.size = buffer.as_ref().and_then(|buffer| {
+                        let key: Entity = buffer.data().copied()?;
+                        state.world.get::<&event::BufferSize>(key).ok().map(|s| *s)
+                    });
+                }
                 let buffer = buffer.as_ref().map(|b| {
                     let entity: Entity = b.data().copied().unwrap();
                     state
@@ -138,6 +237,10 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
             }
             Request::<WlSurface>::Commit => {
                 if configured {
+                    if let Some(mut cursor) = data.get::<&mut event::CursorSurface>() {
+                        let factor = cursor.image_factor(state.current_scale);
+                        state.update_cursor_image(*entity, &mut cursor, factor);
+                    }
                     client.commit();
                 }
             }
@@ -303,7 +406,10 @@ impl<S: X11Selection> Dispatch<WlShmPool, client::wl_shm_pool::WlShmPool> for In
                     entity,
                 );
                 let server = data_init.init(id, entity);
-                state.world.spawn_at(entity, (client, server));
+                state.world.spawn_at(
+                    entity,
+                    (client, server, event::BufferSize { width, height }),
+                );
             }
             Request::<WlShmPool>::Resize { size } => {
                 c_pool.resize(size);
@@ -358,23 +464,23 @@ impl<S: X11Selection> Dispatch<WlPointer, Entity> for InnerServerState<S> {
                 hotspot_y,
                 surface,
             } => {
+                let surf_key: Option<Entity> = surface.and_then(|s| s.data().copied());
+                let (hotspot_x, hotspot_y) =
+                    state.mark_cursor_surface(surf_key, *entity, serial, (hotspot_x, hotspot_y));
                 let c_pointer = state
                     .world
                     .get::<&client::wl_pointer::WlPointer>(*entity)
                     .unwrap();
-
-                let c_surface = surface.and_then(|s| {
-                    let e = s.data().copied()?;
-                    Some(
-                        state
-                            .world
-                            .get::<&client::wl_surface::WlSurface>(e)
-                            .unwrap(),
-                    )
+                let c_surface = surf_key.map(|key| {
+                    state
+                        .world
+                        .get::<&client::wl_surface::WlSurface>(key)
+                        .unwrap()
                 });
                 c_pointer.set_cursor(serial, c_surface.as_deref(), hotspot_x, hotspot_y);
             }
             Request::<WlPointer>::Release => {
+                let _ = state.world.remove_one::<CurrentCursor>(*entity);
                 let (client, _) = state
                     .world
                     .remove::<(client::wl_pointer::WlPointer, WlPointer)>(*entity)
@@ -1148,6 +1254,14 @@ impl<S: X11Selection> Dispatch<s_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2, En
                 hotspot_y,
             } => {
                 let surf_key: Option<Entity> = surface.map(|s| s.data().copied().unwrap());
+                // Release the tool borrow so the surface can be marked as a cursor.
+                drop(client);
+                let (hotspot_x, hotspot_y) =
+                    state.mark_cursor_surface(surf_key, *entity, serial, (hotspot_x, hotspot_y));
+                let client = state
+                    .world
+                    .get::<&c_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2>(*entity)
+                    .unwrap();
                 let c_surface = surf_key.map(|key| {
                     state
                         .world
