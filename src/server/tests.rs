@@ -3687,3 +3687,158 @@ fn hidden_pointer_cursor_stays_hidden_after_scale_change() {
         Some(testwl::PointerCursorRequest::Hidden)
     );
 }
+
+mod cursor_shapes {
+    use super::*;
+    use testwl::PointerCursorRequest;
+    use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape;
+
+    fn fixture(
+        cursor_shape: bool,
+    ) -> (
+        TestFixture<FakeXConnection>,
+        Compositor,
+        TestObject<WlPointer>,
+    ) {
+        let mut f = TestFixture::new_pre_connect(|testwl| {
+            if cursor_shape {
+                testwl.enable_cursor_shape();
+            }
+        });
+        assert_eq!(f.satellite.supports_cursor_shapes(), cursor_shape);
+        let comp = f.compositor();
+        let pointer =
+            TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+        f.new_output(0, 0);
+        f.run();
+        (f, comp, pointer)
+    }
+
+    fn cursor_surface(f: &TestFixture<FakeXConnection>) -> PointerCursorRequest {
+        PointerCursorRequest::Surface(f.testwl.last_created_surface_id().unwrap())
+    }
+
+    // A cursor XFixes knows by name is drawn by the compositor from its own
+    // theme, instead of from Xwayland's image.
+    #[test]
+    fn named_x_cursor_is_forwarded_as_shape() {
+        let (mut f, comp, pointer) = fixture(true);
+        f.satellite.set_x_cursor_name(Some("xterm"));
+        comp.set_cursor(&pointer, 24, 24, (12, 12));
+        f.run();
+
+        assert_eq!(
+            f.testwl.pointer_cursor(),
+            Some(PointerCursorRequest::Shape(Shape::Text))
+        );
+    }
+
+    // The name arrives on the X connection and the image on the Wayland one, in
+    // either order; whichever comes last decides.
+    #[test]
+    fn name_arriving_after_the_image_switches_between_shape_and_image() {
+        let (mut f, comp, pointer) = fixture(true);
+        comp.set_cursor(&pointer, 24, 24, (5, 1));
+        f.run();
+        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
+
+        f.satellite.set_x_cursor_name(Some("left_ptr"));
+        f.run();
+        assert_eq!(
+            f.testwl.pointer_cursor(),
+            Some(PointerCursorRequest::Shape(Shape::Default))
+        );
+
+        // An unnamed cursor (a custom image) goes back to the image, with the
+        // hotspot Xwayland gave for it.
+        f.satellite.set_x_cursor_name(None);
+        f.run();
+        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
+        assert_eq!(f.testwl.cursor_hotspot(), Some((5, 1)));
+    }
+
+    #[test]
+    fn unknown_name_keeps_the_image() {
+        let (mut f, comp, pointer) = fixture(true);
+        f.satellite.set_x_cursor_name(Some("my-custom-crosshair"));
+        comp.set_cursor(&pointer, 24, 24, (12, 12));
+        f.run();
+
+        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
+    }
+
+    #[test]
+    fn without_cursor_shape_support_the_image_is_used() {
+        let (mut f, comp, pointer) = fixture(false);
+        f.satellite.set_x_cursor_name(Some("xterm"));
+        comp.set_cursor(&pointer, 24, 24, (12, 12));
+        f.run();
+
+        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
+        assert_eq!(f.testwl.cursor_hotspot(), Some((12, 12)));
+    }
+
+    #[test]
+    fn hidden_cursor_stays_hidden_whatever_its_name() {
+        let (mut f, comp, pointer) = fixture(true);
+        f.satellite.set_x_cursor_name(Some("left_ptr"));
+        comp.set_cursor(&pointer, 24, 24, (5, 1));
+        f.run();
+        pointer
+            .send_request(Req::<WlPointer>::SetCursor {
+                serial: 0,
+                surface: None,
+                hotspot_x: 0,
+                hotspot_y: 0,
+            })
+            .unwrap();
+        f.run();
+
+        assert_eq!(
+            f.testwl.pointer_cursor(),
+            Some(PointerCursorRequest::Hidden)
+        );
+    }
+
+    #[test]
+    fn image_replaced_by_a_shape_still_follows_scale_changes() {
+        let (mut f, comp, pointer) = fixture(true);
+        set_scale(&mut f, 2);
+        f.satellite.set_x_cursor_name(Some("xterm"));
+        comp.set_cursor(&pointer, 48, 48, (10, 20));
+        f.run();
+        set_scale(&mut f, 1);
+        assert_eq!(
+            f.testwl.pointer_cursor(),
+            Some(PointerCursorRequest::Shape(Shape::Text))
+        );
+        f.satellite.set_x_cursor_name(None);
+        f.run();
+        assert_eq!(f.testwl.cursor_hotspot(), Some((10, 20)));
+        assert_eq!(cursor_viewport(&f), (-1, -1));
+    }
+
+    // Xwayland drops its callback and asks for another when the cursor was hidden
+    // in between, so several can arrive before satellite answers.
+    #[test]
+    fn every_frame_callback_behind_a_shape_is_done() {
+        use wayland_client::protocol::wl_callback::WlCallback;
+
+        let (mut f, comp, pointer) = fixture(true);
+        f.satellite.set_x_cursor_name(Some("xterm"));
+        let surface = comp.set_cursor(&pointer, 24, 24, (12, 12));
+        f.run();
+        let callbacks = [(), ()].map(|()| {
+            comp.set_cursor_on(&pointer, &surface, 24, 24, (12, 12));
+            let callback =
+                TestObject::<WlCallback>::from_request(&surface.obj, Req::<WlSurface>::Frame {});
+            surface.send_request(Req::<WlSurface>::Commit).unwrap();
+            callback
+        });
+        f.run();
+        f.run();
+        for callback in &callbacks {
+            assert_eq!(callback.data.events.lock().unwrap().len(), 1);
+        }
+    }
+}

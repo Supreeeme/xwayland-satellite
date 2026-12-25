@@ -1,9 +1,11 @@
 use super::*;
+use cursor_shape::{PointerCursor, SentCursor};
 use hecs::{CommandBuffer, DynamicBundle};
 use log::{debug, error, trace, warn};
 use macros::simple_event_shunt;
 use std::sync::{Arc, OnceLock};
 use wayland_client::globals::Global;
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use wayland_protocols::{
     wp::{
         fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -69,6 +71,13 @@ use wayland_server::{
 /// cannot restore a hidden or replaced cursor.
 struct CurrentCursor(Option<Entity>);
 
+/// The last frame callback Xwayland asked for on a cursor surface.
+struct CursorFrame {
+    callback: WlCallback,
+    /// Whether the compositor was asked for the callback too.
+    forwarded: bool,
+}
+
 impl<S: X11Selection> InnerServerState<S> {
     /// Record that Xwayland uses `surface` as a cursor image and return the
     /// hotspot to forward, in logical coordinates.
@@ -106,6 +115,92 @@ impl<S: X11Selection> InnerServerState<S> {
         cursor.logical_hotspot()
     }
 
+    pub(crate) fn supports_cursor_shapes(&self) -> bool {
+        self.cursor_shape_manager.is_some()
+    }
+
+    /// Record the name of the X cursor now displayed (from XFixes) and resend
+    /// the cursor of every pointer whose shape/image choice it changes.
+    pub(crate) fn set_x_cursor_name(&mut self, name: Option<&str>) {
+        let shape = name.and_then(cursor_shape::shape_for_x_cursor_name);
+        debug!("x cursor name {name:?} -> shape {shape:?}");
+        if shape == self.x_cursor_shape {
+            return;
+        }
+        self.x_cursor_shape = shape;
+        let pointers: Vec<Entity> = self
+            .world
+            .query::<&PointerCursor>()
+            .iter()
+            .map(|(entity, _)| entity)
+            .collect();
+        for pointer in pointers {
+            self.apply_pointer_cursor(pointer);
+        }
+    }
+
+    /// Send the compositor what the X cursor of `pointer` should look like: a
+    /// cursor shape when the displayed X cursor has a known name and the
+    /// compositor supports shapes, otherwise Xwayland's image.
+    fn apply_pointer_cursor(&self, pointer: Entity) {
+        let Ok(mut cursor) = self.world.get::<&mut PointerCursor>(pointer) else {
+            return;
+        };
+        let device = self.world.get::<&WpCursorShapeDeviceV1>(pointer).ok();
+        let wanted = cursor.wanted(self.x_cursor_shape, device.is_some());
+        if cursor.sent == Some((cursor.serial, wanted)) {
+            return;
+        }
+        let Ok(c_pointer) = self.world.get::<&client::wl_pointer::WlPointer>(pointer) else {
+            return;
+        };
+        match wanted {
+            SentCursor::Hidden => c_pointer.set_cursor(cursor.serial, None, 0, 0),
+            SentCursor::Shape(shape) => device.unwrap().set_shape(cursor.serial, shape),
+            SentCursor::Image { surface, hotspot } => {
+                let Ok(c_surface) = self.world.get::<&client::wl_surface::WlSurface>(surface)
+                else {
+                    return;
+                };
+                c_pointer.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
+            }
+        }
+        cursor.sent = Some((cursor.serial, wanted));
+    }
+
+    /// Whether a cursor shape is shown in place of the image on `surface`.
+    fn shape_replaces(&self, surface: Entity) -> bool {
+        self.world
+            .query::<&PointerCursor>()
+            .iter()
+            .any(|(_, cursor)| {
+                cursor.surface == Some(surface)
+                    && matches!(cursor.sent, Some((_, SentCursor::Shape(_))))
+            })
+    }
+
+    /// Xwayland sends no new cursor image until the frame callback of the last
+    /// one is done, and the compositor does not draw the image while a shape is
+    /// shown. Answer for it, or the surface would still hold an old cursor when
+    /// the image is needed again.
+    pub(super) fn finish_replaced_cursor_frames(&mut self) {
+        let surfaces: Vec<Entity> = self
+            .world
+            .query::<&CursorFrame>()
+            .iter()
+            .filter(|(surface, frame)| !frame.forwarded || self.shape_replaces(*surface))
+            .map(|(surface, _)| surface)
+            .collect();
+        for surface in surfaces {
+            let frame = self.world.remove_one::<CursorFrame>(surface).unwrap();
+            // Milliseconds from any base, wrapping.
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |time| time.as_millis() as u32);
+            frame.callback.done(time);
+        }
+    }
+
     /// Xwayland need not resend a stationary cursor when the X11 scale changes.
     pub(super) fn rescale_cursors(&self) {
         for (surface, (cursor, client)) in self
@@ -140,19 +235,18 @@ impl<S: X11Selection> InnerServerState<S> {
         if hotspot == sent_hotspot || !is_current {
             return;
         }
-        let c_surface = self
-            .world
-            .get::<&client::wl_surface::WlSurface>(surface)
-            .unwrap();
-        if let Ok(pointer) = self
-            .world
-            .get::<&client::wl_pointer::WlPointer>(cursor.owner)
-        {
-            pointer.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
+        if let Ok(mut current) = self.world.get::<&mut PointerCursor>(cursor.owner) {
+            current.hotspot = hotspot;
+            drop(current);
+            self.apply_pointer_cursor(cursor.owner);
         } else if let Ok(tool) = self
             .world
             .get::<&c_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2>(cursor.owner)
         {
+            let c_surface = self
+                .world
+                .get::<&client::wl_surface::WlSurface>(surface)
+                .unwrap();
             tool.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
         }
     }
@@ -229,7 +323,24 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
             }
             Request::<WlSurface>::Frame { callback } => {
                 let cb = data_init.init(callback, ());
-                if configured {
+                let mut forward = true;
+                if data.has::<event::CursorSurface>() {
+                    if let Some(last) = data.get::<&CursorFrame>()
+                        && !last.forwarded
+                    {
+                        // Xwayland has dropped it, but its id is still in use.
+                        last.callback.done(0);
+                    }
+                    forward = !state.shape_replaces(*entity);
+                    let frame = CursorFrame {
+                        callback: cb.clone(),
+                        forwarded: forward,
+                    };
+                    cmd.insert_one(*entity, frame);
+                }
+                if !forward {
+                    // Done in `finish_replaced_cursor_frames`.
+                } else if configured {
                     client.frame(&state.qh, cb);
                 } else {
                     cmd.insert(*entity, (cb,));
@@ -465,22 +576,34 @@ impl<S: X11Selection> Dispatch<WlPointer, Entity> for InnerServerState<S> {
                 surface,
             } => {
                 let surf_key: Option<Entity> = surface.and_then(|s| s.data().copied());
-                let (hotspot_x, hotspot_y) =
+                let hotspot =
                     state.mark_cursor_surface(surf_key, *entity, serial, (hotspot_x, hotspot_y));
-                let c_pointer = state
+                let sent = state
                     .world
-                    .get::<&client::wl_pointer::WlPointer>(*entity)
+                    .get::<&PointerCursor>(*entity)
+                    .ok()
+                    .and_then(|cursor| cursor.sent);
+                state
+                    .world
+                    .insert_one(
+                        *entity,
+                        PointerCursor {
+                            serial,
+                            surface: surf_key,
+                            hotspot,
+                            sent,
+                        },
+                    )
                     .unwrap();
-                let c_surface = surf_key.map(|key| {
-                    state
-                        .world
-                        .get::<&client::wl_surface::WlSurface>(key)
-                        .unwrap()
-                });
-                c_pointer.set_cursor(serial, c_surface.as_deref(), hotspot_x, hotspot_y);
+                state.apply_pointer_cursor(*entity);
             }
             Request::<WlPointer>::Release => {
-                let _ = state.world.remove_one::<CurrentCursor>(*entity);
+                if let Ok(device) = state.world.remove_one::<WpCursorShapeDeviceV1>(*entity) {
+                    device.destroy();
+                }
+                let _ = state
+                    .world
+                    .remove::<(CurrentCursor, PointerCursor)>(*entity);
                 let (client, _) = state
                     .world
                     .remove::<(client::wl_pointer::WlPointer, WlPointer)>(*entity)
@@ -557,8 +680,15 @@ impl<S: X11Selection> Dispatch<WlSeat, Entity> for InnerServerState<S> {
                         .unwrap()
                         .get_pointer(&state.qh, *entity)
                 };
+                let shape_device = state
+                    .cursor_shape_manager
+                    .as_ref()
+                    .map(|manager| manager.get_pointer(&client, &state.qh, ()));
                 let server = data_init.init(id, *entity);
                 state.world.insert(*entity, (client, server)).unwrap();
+                if let Some(device) = shape_device {
+                    state.world.insert_one(*entity, device).unwrap();
+                }
             }
             Request::<WlSeat>::GetKeyboard { id } => {
                 let client = {

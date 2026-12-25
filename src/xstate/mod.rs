@@ -111,6 +111,8 @@ pub struct XState {
     selection_state: SelectionState,
     settings: Settings,
     max_req_bytes: usize,
+    /// Cursor names already looked up, by atom.
+    cursor_names: HashMap<u32, String>,
 }
 
 impl XState {
@@ -163,10 +165,10 @@ impl XState {
             })
             .unwrap();
 
-        // negotiate xfixes version
+        // negotiate xfixes version (2 for cursor names)
         let reply = connection
             .wait_for_reply(connection.send_request(&xcb::xfixes::QueryVersion {
-                client_major_version: 1,
+                client_major_version: 2,
                 client_minor_version: 0,
             }))
             .unwrap();
@@ -212,6 +214,13 @@ impl XState {
                     value_list: &[x::Cw::Cursor(left_ptr)],
                 })
                 .unwrap();
+            // xcb-cursor does not name the cursors it loads.
+            if !left_ptr.is_none() {
+                connection.send_request(&xcb::xfixes::SetCursorName {
+                    cursor: left_ptr,
+                    name: b"left_ptr",
+                });
+            }
         }
 
         let wm_window = connection.generate_id();
@@ -231,6 +240,7 @@ impl XState {
             selection_state,
             settings,
             max_req_bytes,
+            cursor_names: HashMap::new(),
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
@@ -247,8 +257,23 @@ impl XState {
 
     pub fn server_state_setup(
         &self,
-        server_state: super::EarlyServerState,
+        mut server_state: super::EarlyServerState,
     ) -> super::RealServerState {
+        if server_state.supports_cursor_shapes() {
+            self.connection
+                .send_and_check_request(&xcb::xfixes::SelectCursorInput {
+                    window: self.root,
+                    event_mask: xcb::xfixes::CursorNotifyMask::DISPLAY_CURSOR,
+                })
+                .unwrap();
+            // CursorNotify only reports changes after the subscription.
+            if let Ok(reply) = self.connection.wait_for_reply(
+                self.connection
+                    .send_request(&xcb::xfixes::GetCursorImageAndName {}),
+            ) {
+                server_state.set_x_cursor_name(Some(&reply.name().to_utf8()));
+            }
+        }
         let mut c = RealConnection::new(self.connection.clone(), self.atoms.clone());
         c.update_outputs(self.root);
         server_state.upgrade_connection(c)
@@ -513,6 +538,10 @@ impl XState {
                     self.handle_client_message(e, server_state);
                 }
                 xcb::Event::X(x::Event::MappingNotify(_)) => {}
+                xcb::Event::XFixes(xcb::xfixes::Event::CursorNotify(e)) => {
+                    let name = self.cursor_name(e.name());
+                    server_state.set_x_cursor_name(name.as_deref());
+                }
                 xcb::Event::RandR(xcb::randr::Event::Notify(e))
                     if matches!(e.u(), xcb::randr::NotifyData::Rc(_)) =>
                 {
@@ -526,6 +555,20 @@ impl XState {
             server_state.run();
         }
         handled
+    }
+
+    /// The XFixes name of a cursor, `None` for an unnamed one.
+    fn cursor_name(&mut self, atom: x::Atom) -> Option<String> {
+        if atom == x::ATOM_NONE {
+            return None;
+        }
+        let connection = &self.connection;
+        Some(
+            self.cursor_names
+                .entry(atom.resource_id())
+                .or_insert_with(|| get_atom_name(connection, atom))
+                .clone(),
+        )
     }
 
     fn handle_client_message(

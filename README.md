@@ -76,6 +76,7 @@ Additionally, satellite can *optionally* take advantage of the following protoco
 - Primary selection
 - Tablet input
 - Fractional scale
+- Cursor shape
 
 ## Troubleshooting
 

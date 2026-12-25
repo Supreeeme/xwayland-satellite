@@ -12,6 +12,10 @@ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use wayland_protocols::{
     wp::{
+        cursor_shape::v1::server::{
+            wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
+            wp_cursor_shape_manager_v1::{self, WpCursorShapeManagerV1},
+        },
         fractional_scale::v1::server::{
             wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
             wp_fractional_scale_v1::{self, WpFractionalScaleV1},
@@ -260,11 +264,20 @@ struct PointerState {
     cursor: Option<PointerCursorRequest>,
 }
 
-/// The last cursor request for a pointer or tablet tool.
+/// A cursor image drawn from a surface.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ShownCursorImage {
+    pub size: (i32, i32),
+    pub hotspot: (i32, i32),
+}
+
+/// The last cursor request for a pointer or tablet tool. A pointer's comes from
+/// `wl_pointer.set_cursor` or `wp_cursor_shape_device_v1.set_shape`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointerCursorRequest {
     Hidden,
     Surface(SurfaceId),
+    Shape(wp_cursor_shape_device_v1::Shape),
 }
 
 struct State {
@@ -278,7 +291,8 @@ struct State {
     last_output: Option<WlOutput>,
     last_output_global: Option<GlobalId>,
     output_counter: u32,
-    callbacks: Vec<WlCallback>,
+    callbacks: Vec<(SurfaceId, WlCallback)>,
+    shown_cursor_images: Vec<ShownCursorImage>,
     seat: Option<WlSeat>,
     pointer: Option<PointerState>,
     keyboard: Option<KeyboardState>,
@@ -312,6 +326,7 @@ impl Default for State {
             last_output_global: None,
             output_counter: 0,
             callbacks: Vec::new(),
+            shown_cursor_images: Vec::new(),
             seat: None,
             pointer: None,
             keyboard: None,
@@ -570,7 +585,35 @@ impl Server {
 
     pub fn dispatch(&mut self) {
         self.display.dispatch_clients(&mut self.state).unwrap();
-        for callback in std::mem::take(&mut self.state.callbacks) {
+        // Like a compositor, only draw (and answer the frame callback of) a cursor surface
+        // while it is the pointer's cursor.
+        let shown = self.state.pointer.as_ref().and_then(|p| match p.cursor {
+            Some(PointerCursorRequest::Surface(id)) => Some((id, p.cursor_hotspot.unwrap())),
+            _ => None,
+        });
+        if let Some((id, hotspot)) = shown
+            && let Some(buffer) = self.state.surfaces.get(&id).and_then(|s| s.buffer.as_ref())
+            && let Some(size) = self.state.buffers.get(buffer)
+        {
+            let image = ShownCursorImage {
+                size: (size.x, size.y),
+                hotspot,
+            };
+            if self.state.shown_cursor_images.last() != Some(&image) {
+                self.state.shown_cursor_images.push(image);
+            }
+        }
+        for (id, callback) in std::mem::take(&mut self.state.callbacks) {
+            let not_displayed = shown.is_none_or(|(shown, _)| shown != id)
+                && self
+                    .state
+                    .surfaces
+                    .get(&id)
+                    .is_some_and(|s| matches!(s.role, None | Some(SurfaceRole::Cursor)));
+            if not_displayed {
+                self.state.callbacks.push((id, callback));
+                continue;
+            }
             callback.done(self.state.begin.elapsed().as_millis().try_into().unwrap());
         }
         self.display.flush_clients().unwrap();
@@ -683,6 +726,22 @@ impl Server {
     /// Every cursor requested for the tablet tool, with its hotspot.
     pub fn tablet_cursors(&self) -> &[(PointerCursorRequest, (i32, i32))] {
         &self.state.tablet_cursors
+    }
+
+    pub fn enable_cursor_shape(&mut self) {
+        self.dh
+            .create_global::<State, WpCursorShapeManagerV1, _>(1, ());
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Every cursor image drawn from a surface so far, in order.
+    pub fn shown_cursor_images(&self) -> &[ShownCursorImage] {
+        &self.state.shown_cursor_images
+    }
+
+    /// Frame callbacks of surfaces that are not displayed.
+    pub fn held_frame_callbacks(&self) -> usize {
+        self.state.callbacks.len()
     }
 
     /// Hotspot of the last `wl_pointer.set_cursor` request.
@@ -2078,7 +2137,8 @@ impl Dispatch<WlSurface, ()> for State {
             Frame { callback } => {
                 // XXX: calling done immediately will cause wayland_backend to panic,
                 // report upstream
-                state.callbacks.push(data_init.init(callback, ()));
+                let id = SurfaceId(resource.id().protocol_id());
+                state.callbacks.push((id, data_init.init(callback, ())));
             }
             DamageBuffer {
                 x,
@@ -2444,6 +2504,54 @@ impl Dispatch<WpViewport, SurfaceId> for State {
                 }
             }
             _ => unimplemented!("{request:?}"),
+        }
+    }
+}
+
+simple_global_dispatch!(WpCursorShapeManagerV1);
+
+impl Dispatch<WpCursorShapeManagerV1, ()> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WpCursorShapeManagerV1,
+        request: <WpCursorShapeManagerV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_cursor_shape_manager_v1::Request::GetPointer {
+                cursor_shape_device,
+                ..
+            } => {
+                data_init.init(cursor_shape_device, ());
+            }
+            wp_cursor_shape_manager_v1::Request::Destroy => {}
+            other => todo!("unhandled cursor shape manager request: {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<WpCursorShapeDeviceV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &WpCursorShapeDeviceV1,
+        request: <WpCursorShapeDeviceV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_cursor_shape_device_v1::Request::SetShape { shape, .. } => {
+                let shape = shape.into_result().expect("invalid cursor shape");
+                if let Some(pointer) = state.pointer.as_mut() {
+                    pointer.cursor = Some(PointerCursorRequest::Shape(shape));
+                }
+            }
+            wp_cursor_shape_device_v1::Request::Destroy => {}
+            other => todo!("unhandled cursor shape device request: {other:?}"),
         }
     }
 }
