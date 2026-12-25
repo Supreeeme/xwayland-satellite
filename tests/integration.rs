@@ -2556,6 +2556,7 @@ mod x_cursors {
         {
             std::fs::write(cursors.join(name), xcursor_file(&[seed as u32 + 2])).unwrap();
         }
+        std::fs::write(cursors.join("wait"), xcursor_file(&[10, 11])).unwrap();
         // Adwaita links `move`, `hand1` and `fleur` like this, Breeze `e-resize`.
         for (name, target) in [
             ("left_ptr", "default"),
@@ -2681,6 +2682,20 @@ mod x_cursors {
             self.f.wait_and_dispatch();
             self.f.testwl.pointer_cursor().unwrap()
         }
+
+        /// The themes are read in the background; cursors without a name are
+        /// recognized from then on.
+        fn wait_for_theme_index(&mut self) {
+            for _ in 0..40 {
+                let text = self.theme_cursor("text");
+                if self.show(text) == PointerCursorRequest::Shape(Shape::Text) {
+                    return;
+                }
+                let other = self.custom_cursor(8, 0);
+                self.show(other);
+            }
+            panic!("the theme's text cursor was never recognized");
+        }
     }
 
     #[test]
@@ -2697,6 +2712,40 @@ mod x_cursors {
             client.show(fleur),
             PointerCursorRequest::Surface(_)
         ));
+    }
+
+    #[test]
+    fn unnamed_theme_cursors_are_recognized() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        client.wait_for_theme_index();
+        for (file, shape) in [
+            ("left_ptr", Shape::Default),
+            ("grab", Shape::Grab),
+            ("ew-resize", Shape::EwResize),
+        ] {
+            let cursor = client.theme_cursor(file);
+            assert_eq!(
+                client.show(cursor),
+                PointerCursorRequest::Shape(shape),
+                "{file}"
+            );
+        }
+        let custom = client.custom_cursor(24, 3);
+        assert!(matches!(
+            client.show(custom),
+            PointerCursorRequest::Surface(_)
+        ));
+    }
+
+    #[test]
+    fn animated_cursors_are_recognized() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        client.wait_for_theme_index();
+        let wait = client.theme_cursor("wait");
+        // XFixes reports the frames without this name.
+        client.name_cursor(wait, "wait");
+        let shape = PointerCursorRequest::Shape(Shape::Wait);
+        assert!((0..40).any(|_| client.show(wait) == shape));
     }
 
     #[test]

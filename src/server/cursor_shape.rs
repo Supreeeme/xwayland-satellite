@@ -8,10 +8,11 @@
 //! theme name of every cursor it loads (`XFixesSetCursorName`), and XFixes
 //! reports the name of the displayed cursor whenever it changes. When that name
 //! has a cursor-shape equivalent, the compositor is asked for the shape instead,
-//! and draws it from its own theme at the output's real scale. Cursors without
-//! a name (XFixes reports an animated one frame by frame, without its name) keep
-//! using the image, and so do the cursors of tablet tools, although the protocol
-//! has shape devices for those as well.
+//! and draws it from its own theme at the output's real scale. A cursor without
+//! a name (XFixes reports an animated one frame by frame, without its name) gets
+//! one if its image is in a configured theme (see `xstate::cursor_theme`). The
+//! others keep using the image, and so do the cursors of tablet tools, although
+//! the protocol has shape devices for those as well.
 //!
 //! The name arrives on the X connection and the image on the Wayland one, in no
 //! guaranteed order. Each pointer therefore remembers the last cursor Xwayland
@@ -33,6 +34,9 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 /// Adwaita, a pointing one in Breeze) and `forbidden` (`no-drop` in Breeze). The
 /// exceptions are the sides and corners, which Breeze draws as an arrow against
 /// an edge under their X names and as a double arrow under the CSS ones.
+///
+/// Themes also use one image for several of these names. The first name listed
+/// here is the one an unnamed cursor with that image is taken for.
 const X_CURSOR_SHAPES: &[(&str, Shape)] = &[
     ("default", Shape::Default),
     ("left_ptr", Shape::Default),
@@ -118,6 +122,11 @@ pub(crate) fn shape_for_x_cursor_name(name: &str) -> Option<Shape> {
         .iter()
         .find(|(known, _)| *known == name)
         .map(|(_, shape)| *shape)
+}
+
+/// Every X cursor name that has a cursor-shape equivalent, preferred names first.
+pub(crate) fn known_x_cursor_names() -> impl Iterator<Item = &'static str> + Clone {
+    X_CURSOR_SHAPES.iter().map(|(name, _)| *name)
 }
 
 /// What the compositor was last told for a pointer.
