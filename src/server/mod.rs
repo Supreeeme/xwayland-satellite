@@ -106,6 +106,7 @@ struct WindowAttributes {
     role: WindowRole,
     override_redirect: bool,
     dims: WindowDims,
+    requested_border_width: Option<u16>,
     size_hints: Option<WmNormalHints>,
     title: Option<WmName>,
     class: Option<String>,
@@ -1077,6 +1078,22 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         };
 
         !win.mapped || win.attrs.role.is_popup()
+    }
+
+    /// Records and returns the border width the client last asked for. Satellite
+    /// doesn't apply it, but has to report it back (ICCCM §4.1.5).
+    pub fn requested_border_width(&mut self, event: &x::ConfigureRequestEvent) -> Option<u16> {
+        let mut win = self
+            .windows
+            .get(&event.window())
+            .and_then(|&id| self.world.get::<&mut WindowData>(id).ok())?;
+        if event
+            .value_mask()
+            .contains(x::ConfigWindowMask::BORDER_WIDTH)
+        {
+            win.attrs.requested_border_width = Some(event.border_width());
+        }
+        win.attrs.requested_border_width
     }
 
     pub fn reconfigure_window(&mut self, event: x::ConfigureNotifyEvent) {

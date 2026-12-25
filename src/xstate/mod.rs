@@ -495,11 +495,11 @@ impl XState {
                         list.push(x::ConfigWindow::Height(e.height().into()));
                     }
 
-                    unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
-                        &x::ConfigureWindow {
-                            window: e.window(),
-                            value_list: &list,
-                        }
+                    let border_width = server_state.requested_border_width(&e);
+                    unwrap_or_skip_bad_window_cont!(self.configure_window(
+                        e.window(),
+                        &list,
+                        border_width
                     ));
                 }
                 xcb::Event::X(x::Event::ClientMessage(e)) => {
@@ -518,6 +518,58 @@ impl XState {
 
             server_state.run();
         }
+    }
+
+    /// Applies a client's ConfigureRequest. Unless that resizes the window, the client
+    /// needs a synthetic ConfigureNotify with the result (ICCCM §4.1.5).
+    fn configure_window(
+        &self,
+        window: x::Window,
+        value_list: &[x::ConfigWindow],
+        requested_border_width: Option<u16>,
+    ) -> XResult<()> {
+        let get_geometry = x::GetGeometry {
+            drawable: x::Drawable::Window(window),
+        };
+        // Sent together to save round trips.
+        let old = self.connection.send_request(&get_geometry);
+        let configure = self
+            .connection
+            .send_request_checked(&x::ConfigureWindow { window, value_list });
+        let new = self.connection.send_request(&get_geometry);
+        let attributes = self
+            .connection
+            .send_request(&x::GetWindowAttributes { window });
+
+        let old = self.connection.wait_for_reply(old)?;
+        self.connection.check_request(configure)?;
+        let new = self.connection.wait_for_reply(new)?;
+        let attributes = self.connection.wait_for_reply(attributes)?;
+        if (old.width(), old.height()) != (new.width(), new.height()) {
+            return Ok(());
+        }
+
+        // The position is that of the outer corner, so it depends on the border width.
+        let border_width = requested_border_width.unwrap_or(new.border_width());
+        let offset = i32::from(new.border_width()) - i32::from(border_width);
+        let event = x::ConfigureNotifyEvent::new(
+            window,
+            window,
+            x::WINDOW_NONE,
+            (i32::from(new.x()) + offset) as i16,
+            (i32::from(new.y()) + offset) as i16,
+            new.width(),
+            new.height(),
+            border_width,
+            attributes.override_redirect(),
+        );
+        self.connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(window),
+            event_mask: x::EventMask::STRUCTURE_NOTIFY,
+            event: &event,
+        })?;
+        Ok(())
     }
 
     fn handle_client_message(

@@ -535,6 +535,20 @@ impl Connection {
     }
 
     #[track_caller]
+    fn await_configure_notify(
+        &mut self,
+        window: x::Window,
+        synthetic: bool,
+    ) -> x::ConfigureNotifyEvent {
+        let xcb::Event::X(x::Event::ConfigureNotify(event)) = self.await_event() else {
+            panic!("Expected ConfigureNotify");
+        };
+        assert_eq!(event.response_type() & 0x80 != 0, synthetic, "{event:?}");
+        assert_eq!(event.window(), window);
+        event
+    }
+
+    #[track_caller]
     fn get_reply<R: xcb::Request>(
         &self,
         req: &R,
@@ -683,11 +697,16 @@ impl Connection {
 
     #[track_caller]
     fn send_client_message(&self, request: &x::ClientMessageEvent) {
+        self.send_to_wm(request);
+    }
+
+    #[track_caller]
+    fn send_to_wm(&self, event: &impl xcb::BaseEvent) {
         self.send_and_check_request(&x::SendEvent {
             propagate: false,
             destination: x::SendEventDest::Window(self.root),
             event_mask: x::EventMask::SUBSTRUCTURE_NOTIFY | x::EventMask::SUBSTRUCTURE_REDIRECT,
-            event: request,
+            event,
         })
         .unwrap();
     }
@@ -979,6 +998,189 @@ fn window_properties_after_reparent() {
     connection.set_property(child, x::ATOM_STRING, x::ATOM_WM_CLASS, c"class".to_bytes());
 
     f.wait_and_dispatch();
+}
+
+#[test]
+fn configure_request_notifications() {
+    use x::ConfigWindow::{Height, StackMode, Width, X, Y};
+
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let toplevel = connection.new_window(connection.root, 0, 0, 100, 100, false);
+    f.map_as_toplevel(&mut connection, toplevel);
+
+    // A managed popup can move in response to ConfigureRequest.
+    let popup = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.set_property(
+        popup,
+        x::ATOM_ATOM,
+        connection.atoms.win_type,
+        &[connection.atoms.win_type_popup_menu],
+    );
+    f.map_as_popup(&mut connection, popup);
+
+    for window in [toplevel, popup] {
+        connection
+            .send_and_check_request(&x::ChangeWindowAttributes {
+                window,
+                value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+            })
+            .unwrap();
+    }
+
+    // The expected events are given as whether each one is synthetic.
+    let mut check = |window, request: &[x::ConfigWindow], events: &[bool], geometry| {
+        connection
+            .send_and_check_request(&x::ConfigureWindow {
+                window,
+                value_list: request,
+            })
+            .unwrap();
+        for &synthetic in events {
+            let e = connection.await_configure_notify(window, synthetic);
+            assert_eq!((e.x(), e.y(), e.width(), e.height()), geometry);
+        }
+    };
+
+    // Nothing changes: only a synthetic event.
+    let size = [Width(100), Height(100)];
+    check(toplevel, &size, &[true], (0, 0, 100, 100));
+    check(toplevel, &[X(50)], &[true], (0, 0, 100, 100));
+    let restack = [StackMode(x::StackMode::Above)];
+    check(toplevel, &restack, &[true], (0, 0, 100, 100));
+
+    // Resized: only a real event. Another one would fail the next check.
+    check(toplevel, &[Width(120)], &[false], (0, 0, 120, 100));
+    let size = [Y(10), Height(30)];
+    check(popup, &size, &[false], (0, 10, 20, 30));
+
+    // Moved: a real event, then a synthetic one.
+    let position = [X(15), Height(30)];
+    check(popup, &position, &[false, true], (15, 10, 20, 30));
+    check(toplevel, &[X(50)], &[true], (0, 0, 120, 100));
+}
+
+#[test]
+fn redirected_resize_reports_unchanged_geometry() {
+    let f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 30, false);
+    connection
+        .send_and_check_request(&x::ChangeWindowAttributes {
+            window,
+            value_list: &[x::Cw::EventMask(
+                x::EventMask::STRUCTURE_NOTIFY | x::EventMask::RESIZE_REDIRECT,
+            )],
+        })
+        .unwrap();
+
+    // Xwayland redirects satellite's resize back to us, leaving the size unchanged.
+    connection
+        .send_and_check_request(&x::ConfigureWindow {
+            window,
+            value_list: &[x::ConfigWindow::Width(40)],
+        })
+        .unwrap();
+    let xcb::Event::X(x::Event::ResizeRequest(request)) = connection.await_event() else {
+        panic!("Expected ResizeRequest");
+    };
+    assert_eq!(request.width(), 40);
+    let event = connection.await_configure_notify(window, true);
+    assert_eq!((event.width(), event.height()), (20, 30));
+}
+
+#[test]
+fn synthetic_configure_notify_uses_requested_border_width() {
+    use x::ConfigWindow::{BorderWidth, Width};
+
+    let f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.generate_id();
+    connection
+        .send_and_check_request(&x::CreateWindow {
+            wid: window,
+            parent: connection.root,
+            depth: 0,
+            x: 1,
+            y: 7,
+            width: 20,
+            height: 30,
+            border_width: 2,
+            class: x::WindowClass::InputOutput,
+            visual: connection.visual,
+            value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+
+    // A request sent by the client itself only counts for the fields in its mask.
+    connection.send_to_wm(&x::ConfigureRequestEvent::new(
+        x::StackMode::Above,
+        connection.root,
+        window,
+        x::WINDOW_NONE,
+        0,
+        0,
+        0,
+        0,
+        0,
+        x::ConfigWindowMask::STACK_MODE,
+    ));
+    let event = connection.await_configure_notify(window, true);
+    assert_eq!((event.x(), event.y(), event.border_width()), (1, 7, 2));
+
+    // The inner origin stays at (3, 9) even when the requested border changes.
+    for (change, expected) in [
+        (Width(20), (1, 7, 2)),
+        (BorderWidth(4), (-1, 5, 4)),
+        (Width(20), (-1, 5, 4)),
+        (BorderWidth(0), (3, 9, 0)),
+        (Width(20), (3, 9, 0)),
+    ] {
+        connection
+            .send_and_check_request(&x::ConfigureWindow {
+                window,
+                value_list: &[change],
+            })
+            .unwrap();
+        let event = connection.await_configure_notify(window, true);
+        assert!(!event.override_redirect());
+        assert_eq!((event.x(), event.y(), event.border_width()), expected);
+        assert_eq!((event.width(), event.height()), (20, 30));
+    }
+}
+
+#[test]
+fn synthetic_configure_request_preserves_override_redirect() {
+    let f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let request = x::ConfigureRequestEvent::new(
+        x::StackMode::Above,
+        connection.root,
+        window,
+        x::WINDOW_NONE,
+        0,
+        0,
+        20,
+        20,
+        0,
+        x::ConfigWindowMask::STACK_MODE,
+    );
+
+    for override_redirect in [true, false] {
+        connection
+            .send_and_check_request(&x::ChangeWindowAttributes {
+                window,
+                value_list: &[
+                    x::Cw::OverrideRedirect(override_redirect),
+                    x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY),
+                ],
+            })
+            .unwrap();
+        connection.send_to_wm(&request);
+        let event = connection.await_configure_notify(window, true);
+        assert_eq!(event.override_redirect(), override_redirect);
+    }
 }
 
 #[test]
