@@ -1,3 +1,4 @@
+mod cursor_theme;
 mod settings;
 use settings::Settings;
 mod selection;
@@ -111,6 +112,14 @@ pub struct XState {
     selection_state: SelectionState,
     settings: Settings,
     max_req_bytes: usize,
+    /// Cursor names already looked up, by atom.
+    cursor_names: HashMap<u32, String>,
+    /// Theme cursor images by hash. Reading the themes takes a noticeable
+    /// moment, so it is built on a background thread started at startup;
+    /// unnamed cursors keep their image until it is ready.
+    cursor_image_index: std::sync::Arc<std::sync::OnceLock<cursor_theme::CursorImageIndex>>,
+    /// Names recognized from the images of unnamed cursors, by XFixes serial.
+    recognized_cursors: HashMap<u32, Option<&'static str>>,
 }
 
 impl XState {
@@ -163,10 +172,10 @@ impl XState {
             })
             .unwrap();
 
-        // negotiate xfixes version
+        // negotiate xfixes version (2 for cursor names)
         let reply = connection
             .wait_for_reply(connection.send_request(&xcb::xfixes::QueryVersion {
-                client_major_version: 1,
+                client_major_version: 2,
                 client_minor_version: 0,
             }))
             .unwrap();
@@ -212,6 +221,13 @@ impl XState {
                     value_list: &[x::Cw::Cursor(left_ptr)],
                 })
                 .unwrap();
+            // xcb-cursor does not name the cursors it loads.
+            if !left_ptr.is_none() {
+                connection.send_request(&xcb::xfixes::SetCursorName {
+                    cursor: left_ptr,
+                    name: b"left_ptr",
+                });
+            }
         }
 
         let wm_window = connection.generate_id();
@@ -231,6 +247,9 @@ impl XState {
             selection_state,
             settings,
             max_req_bytes,
+            cursor_names: HashMap::new(),
+            cursor_image_index: Default::default(),
+            recognized_cursors: HashMap::new(),
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
@@ -247,8 +266,24 @@ impl XState {
 
     pub fn server_state_setup(
         &self,
-        server_state: super::EarlyServerState,
+        mut server_state: super::EarlyServerState,
     ) -> super::RealServerState {
+        if server_state.supports_cursor_shapes() {
+            self.connection
+                .send_and_check_request(&xcb::xfixes::SelectCursorInput {
+                    window: self.root,
+                    event_mask: xcb::xfixes::CursorNotifyMask::DISPLAY_CURSOR,
+                })
+                .unwrap();
+            // CursorNotify only reports changes after the subscription.
+            if let Ok(reply) = self.connection.wait_for_reply(
+                self.connection
+                    .send_request(&xcb::xfixes::GetCursorImageAndName {}),
+            ) {
+                server_state.set_x_cursor_name(Some(&reply.name().to_utf8()));
+            }
+            self.start_cursor_image_index();
+        }
         let mut c = RealConnection::new(self.connection.clone(), self.atoms.clone());
         c.update_outputs(self.root);
         server_state.upgrade_connection(c)
@@ -513,6 +548,12 @@ impl XState {
                     self.handle_client_message(e, server_state);
                 }
                 xcb::Event::X(x::Event::MappingNotify(_)) => {}
+                xcb::Event::XFixes(xcb::xfixes::Event::CursorNotify(e)) => {
+                    let name = self
+                        .cursor_name(e.name())
+                        .or_else(|| self.recognize_cursor(e.cursor_serial()).map(str::to_owned));
+                    server_state.set_x_cursor_name(name.as_deref());
+                }
                 xcb::Event::RandR(xcb::randr::Event::Notify(e))
                     if matches!(e.u(), xcb::randr::NotifyData::Rc(_)) =>
                 {
@@ -526,6 +567,76 @@ impl XState {
             server_state.run();
         }
         handled
+    }
+
+    /// The XFixes name of a cursor, `None` for an unnamed one.
+    fn cursor_name(&mut self, atom: x::Atom) -> Option<String> {
+        if atom == x::ATOM_NONE {
+            return None;
+        }
+        let connection = &self.connection;
+        Some(
+            self.cursor_names
+                .entry(atom.resource_id())
+                .or_insert_with(|| get_atom_name(connection, atom))
+                .clone(),
+        )
+    }
+
+    /// Name an unnamed cursor by matching its image against the cursor themes
+    /// (see `cursor_theme`).
+    fn recognize_cursor(&mut self, serial: u32) -> Option<&'static str> {
+        /// Bound on remembered cursors: some clients keep creating new ones.
+        const MAX_RECOGNIZED: usize = 4096;
+
+        if let Some(name) = self.recognized_cursors.get(&serial) {
+            return *name;
+        }
+        // Not ready yet: keep the image, and try again when this cursor is
+        // displayed next.
+        let index = self.cursor_image_index.get()?;
+        let reply = self
+            .connection
+            .wait_for_reply(
+                self.connection
+                    .send_request(&xcb::xfixes::GetCursorImage {}),
+            )
+            .ok()?;
+        // The cursor may have changed again since the event was sent, or this is
+        // the first frame of an animated one (the reply is then for the whole
+        // animation, with serial 0). A later event covers it.
+        if reply.cursor_serial() != serial {
+            return None;
+        }
+        let hash = cursor_theme::image_hash(
+            (reply.width().into(), reply.height().into()),
+            (reply.xhot().into(), reply.yhot().into()),
+            reply.cursor_image(),
+        );
+        let name = index.lookup(hash);
+        debug!("unnamed cursor {serial} recognized as {name:?}");
+        if self.recognized_cursors.len() >= MAX_RECOGNIZED {
+            self.recognized_cursors.clear();
+        }
+        self.recognized_cursors.insert(serial, name);
+        name
+    }
+
+    fn start_cursor_image_index(&self) {
+        let index = self.cursor_image_index.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cursor-theme-index".into())
+            .spawn(move || {
+                let built = cursor_theme::CursorImageIndex::build(
+                    &cursor_theme::candidate_themes(),
+                    crate::server::cursor_shape::known_x_cursor_names(),
+                    &cursor_theme::search_path(),
+                );
+                let _ = index.set(built);
+            });
+        if let Err(err) = spawned {
+            warn!("could not start the cursor theme index: {err}");
+        }
     }
 
     fn handle_client_message(

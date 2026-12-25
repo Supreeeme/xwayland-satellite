@@ -75,7 +75,8 @@ or otherwise intercepted for proper functionality, such as:
 these surfaces must have roles, such as `xdg_toplevel` and `xdg_popup` and friends
 - `xdg_output` - Xwayland will use `xdg_output`'s logical size for sizing the X11 screen, but this leads to the wrong size
 when the output is scaled, and blurry windows as you may have seen in other Xwayland integrations.
-- `wl_pointer` - For handling scaled mouse output, since we are changing the reported output/surface sizes.
+- `wl_pointer` - For handling scaled mouse output, since we are changing the reported output/surface sizes. Cursor images
+are scaled as well, or replaced by a `cursor-shape-v1` shape when satellite knows which cursor they are.
 
 Note that there may be some interfaces that are only used from satellite's client side, such as `xdg_wm_base`. These
 are interfaces that Xwayland is not actually interested in, but satellite itself uses to provide some sort of functionality
