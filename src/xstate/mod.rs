@@ -114,6 +114,9 @@ pub struct XState {
     /// The contents of `_NET_CLIENT_LIST`: the mapped windows that are not
     /// override-redirect, in the order they were mapped.
     client_list: Vec<x::Window>,
+    /// The contents of `_NET_CLIENT_LIST_STACKING`: the same windows, bottom to
+    /// top.
+    client_stacking: Vec<x::Window>,
 }
 
 impl XState {
@@ -235,6 +238,7 @@ impl XState {
             settings,
             max_req_bytes,
             client_list: Vec::new(),
+            client_stacking: Vec::new(),
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
@@ -274,6 +278,26 @@ impl XState {
         self.set_root_property(self.atoms.client_list, x::ATOM_WINDOW, &self.client_list);
     }
 
+    fn update_client_stacking(&mut self) {
+        let tree = self
+            .connection
+            .wait_for_reply(
+                self.connection
+                    .send_request(&x::QueryTree { window: self.root }),
+            )
+            .unwrap();
+        let stacking: Vec<_> = tree
+            .children()
+            .iter()
+            .copied()
+            .filter(|window| self.client_list.contains(window))
+            .collect();
+        if stacking != self.client_stacking {
+            self.set_root_property(self.atoms.client_list_stacking, x::ATOM_WINDOW, &stacking);
+            self.client_stacking = stacking;
+        }
+    }
+
     fn create_ewmh_window(&mut self) {
         self.connection
             .send_and_check_request(&x::CreateWindow {
@@ -294,12 +318,14 @@ impl XState {
         self.set_root_property(self.atoms.wm_check, x::ATOM_WINDOW, &[self.wm_window]);
         self.set_root_property(self.atoms.active_win, x::ATOM_WINDOW, &[x::Window::none()]);
         self.publish_client_list();
+        self.set_root_property::<x::Window>(self.atoms.client_list_stacking, x::ATOM_WINDOW, &[]);
         self.set_root_property(
             self.atoms.supported,
             x::ATOM_ATOM,
             &[
                 self.atoms.active_win,
                 self.atoms.client_list,
+                self.atoms.client_list_stacking,
                 self.atoms.motif_wm_hints,
                 self.atoms.net_wm_state,
                 self.atoms.wm_fullscreen,
@@ -439,9 +465,14 @@ impl XState {
                     if !e.override_redirect() {
                         self.client_list.push(e.window());
                         self.publish_client_list();
+                        self.update_client_stacking();
                     }
                 }
                 xcb::Event::X(x::Event::ConfigureNotify(e)) => {
+                    // Also sent when a window is raised.
+                    if self.client_list.contains(&e.window()) {
+                        self.update_client_stacking();
+                    }
                     server_state.reconfigure_window(e);
                 }
                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
@@ -450,6 +481,7 @@ impl XState {
                     if let Some(index) = self.client_list.iter().position(|w| *w == e.window()) {
                         self.client_list.remove(index);
                         self.publish_client_list();
+                        self.update_client_stacking();
                     }
                     let active_win = self
                         .connection
@@ -928,6 +960,7 @@ xcb::atoms_struct! {
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
+        client_list_stacking => b"_NET_CLIENT_LIST_STACKING" only_if_exists = false,
         supported => b"_NET_SUPPORTED" only_if_exists = false,
         motif_wm_hints => b"_MOTIF_WM_HINTS" only_if_exists = false,
         utf8_string => b"UTF8_STRING" only_if_exists = false,

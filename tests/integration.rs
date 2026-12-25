@@ -350,6 +350,7 @@ xcb::atoms_struct! {
         wm_protocols => b"WM_PROTOCOLS",
         net_active_window => b"_NET_ACTIVE_WINDOW",
         net_client_list => b"_NET_CLIENT_LIST",
+        net_client_list_stacking => b"_NET_CLIENT_LIST_STACKING",
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
@@ -1116,6 +1117,36 @@ fn client_list() {
     connection.destroy_window(first);
     f.wait_and_dispatch();
     assert!(client_list(&connection).is_empty());
+}
+
+#[test]
+fn client_list_stacking() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let stacking = |connection: &Connection| {
+        connection.get_root_windows(connection.atoms.net_client_list_stacking)
+    };
+    assert!(stacking(&connection).is_empty());
+
+    let a = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface_a = f.map_as_toplevel(&mut connection, a);
+    let b = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface_b = f.map_as_toplevel(&mut connection, b);
+
+    // The window under the pointer is raised, so it has to be last.
+    for (surface, order) in [
+        (surface_a, [b, a]),
+        (surface_b, [a, b]),
+        (surface_a, [b, a]),
+    ] {
+        f.testwl.move_pointer_to(surface, 5.0, 5.0);
+        f.wait_and_dispatch();
+        assert_eq!(stacking(&connection), order);
+    }
+
+    connection.destroy_window(a);
+    f.wait_and_dispatch();
+    assert_eq!(stacking(&connection), [b]);
 }
 
 #[test]
