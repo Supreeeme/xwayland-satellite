@@ -113,6 +113,7 @@ struct WindowAttributes {
     group: Option<x::Window>,
     decorations: Option<Decorations>,
     transient_for: Option<x::Window>,
+    fullscreen: bool,
 }
 
 impl WindowAttributes {
@@ -1210,26 +1211,23 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         };
 
-        let Some(role) = data.get::<&SurfaceRole>() else {
-            warn!("Tried to set window without role fullscreen: {window:?}");
-            return;
-        };
-
-        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
-            warn!("Tried to set an unmapped toplevel or non toplevel fullscreen: {window:?}");
-            return;
-        };
-
         use crate::xstate::SetState;
-        match state {
-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
-            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
-            SetState::Toggle => {
-                if toplevel.fullscreen {
-                    toplevel.toplevel.unset_fullscreen()
-                } else {
-                    toplevel.toplevel.set_fullscreen(None)
-                }
+        let mut win = data.get::<&mut WindowData>().unwrap();
+        let fullscreen = match state {
+            SetState::Add => true,
+            SetState::Remove => false,
+            SetState::Toggle => !win.attrs.fullscreen,
+        };
+        debug!("setting {window:?} fullscreen to {fullscreen}");
+        win.attrs.fullscreen = fullscreen;
+
+        if let Some(role) = data.get::<&SurfaceRole>()
+            && let SurfaceRole::Toplevel(Some(toplevel)) = &*role
+        {
+            if fullscreen {
+                toplevel.toplevel.set_fullscreen(None);
+            } else {
+                toplevel.toplevel.unset_fullscreen();
             }
         }
     }
@@ -1407,7 +1405,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
         let xdg_surface;
         let mut popup_for = None;
-        let mut fullscreen = false;
+        let mut fullscreen;
         let splash;
 
         {
@@ -1429,6 +1427,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 }
             }
             splash = window_data.attrs.role == WindowRole::Splash;
+            fullscreen = window_data.attrs.fullscreen;
+            if fullscreen {
+                popup_for = None;
+            }
 
             let (width, height) = (window_data.attrs.dims.width, window_data.attrs.dims.height);
             for (_, dimensions) in self.world.query::<&OutputDimensions>().iter() {

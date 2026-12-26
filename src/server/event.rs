@@ -391,6 +391,8 @@ impl SurfaceEvents {
                     toplevel.fullscreen =
                         states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
                     if toplevel.fullscreen != prev_fs {
+                        data.get::<&mut WindowData>().unwrap().attrs.fullscreen =
+                            toplevel.fullscreen;
                         state.connection.set_fullscreen(
                             *data.get::<&x::Window>().unwrap(),
                             toplevel.fullscreen,
