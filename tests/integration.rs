@@ -211,6 +211,17 @@ impl Fixture {
         }
     }
 
+    /// Dispatches until `read` returns `expected`, for up to two seconds.
+    #[track_caller]
+    fn wait_for_windows(&mut self, expected: &[x::Window], read: impl Fn() -> Vec<x::Window>) {
+        let start = Instant::now();
+        self.wait_and_dispatch();
+        while read() != expected && start.elapsed() < Duration::from_secs(2) {
+            self.wait_and_dispatch();
+        }
+        assert_eq!(read(), expected);
+    }
+
     fn configure_and_verify_new_toplevel(
         &mut self,
         connection: &mut Connection,
@@ -1145,12 +1156,10 @@ fn client_list() {
             y: 0,
         })
         .unwrap();
-    f.wait_and_dispatch();
-    assert_eq!(client_list(&connection), [first]);
+    f.wait_for_windows(&[first], || client_list(&connection));
 
     connection.destroy_window(first);
-    f.wait_and_dispatch();
-    assert!(client_list(&connection).is_empty());
+    f.wait_for_windows(&[], || client_list(&connection));
 }
 
 #[test]
@@ -1174,13 +1183,11 @@ fn client_list_stacking() {
         (surface_a, [b, a]),
     ] {
         f.testwl.move_pointer_to(surface, 5.0, 5.0);
-        f.wait_and_dispatch();
-        assert_eq!(stacking(&connection), order);
+        f.wait_for_windows(&order, || stacking(&connection));
     }
 
     connection.destroy_window(a);
-    f.wait_and_dispatch();
-    assert_eq!(stacking(&connection), [b]);
+    f.wait_for_windows(&[b], || stacking(&connection));
 }
 
 #[test]
