@@ -277,6 +277,7 @@ struct State {
     tablet_tool: Option<ZwpTabletToolV2>,
     configure_serial: u32,
     clipboard: Option<WlDataSource>,
+    hold_clipboard_pipe: Option<std::sync::mpsc::Sender<OwnedFd>>,
     primary: Option<ZwpPrimarySelectionSourceV1>,
     data_device_man: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
@@ -309,6 +310,7 @@ impl Default for State {
             tablet_tool: None,
             configure_serial: 0,
             clipboard: None,
+            hold_clipboard_pipe: None,
             primary: None,
             primary_man: None,
             primary_device: None,
@@ -749,6 +751,17 @@ impl Server {
         ret
     }
 
+    pub fn request_clipboard_pipe(&mut self, mime: &str) -> OwnedFd {
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        self.state
+            .clipboard
+            .as_ref()
+            .expect("no clipboard source")
+            .send(mime.into(), writer.as_fd());
+        self.display.flush_clients().unwrap();
+        reader
+    }
+
     #[track_caller]
     pub fn clipboard_paste_data(
         &mut self,
@@ -787,6 +800,12 @@ impl Server {
 
     pub fn data_source_exists(&self) -> bool {
         self.state.clipboard.is_none()
+    }
+
+    pub fn hold_next_clipboard_pipe(&mut self) -> std::sync::mpsc::Receiver<OwnedFd> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(self.state.hold_clipboard_pipe.replace(sender).is_none());
+        receiver
     }
 
     #[track_caller]
@@ -1206,7 +1225,11 @@ impl Dispatch<ZwpPrimarySelectionOfferV1, Vec<PasteData>> for State {
                     .position(|data| data.mime_type == mime_type)
                     .unwrap_or_else(|| panic!("Invalid mime type: {mime_type}"));
 
-                PipeWriter::from(fd).write_all(&data[pos].data).unwrap();
+                match PipeWriter::from(fd).write_all(&data[pos].data) {
+                    Ok(()) => {}
+                    Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => panic!("Failed to write paste data: {e:?}"),
+                }
             }
             Request::Destroy => {}
             other => todo!("{other:?}"),
@@ -1275,7 +1298,7 @@ impl GlobalDispatch<WlDataDeviceManager, ()> for State {
 
 impl Dispatch<WlDataOffer, Vec<PasteData>> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &WlDataOffer,
         request: <WlDataOffer as Resource>::Request,
@@ -1290,7 +1313,15 @@ impl Dispatch<WlDataOffer, Vec<PasteData>> for State {
                     .position(|data| data.mime_type == mime_type)
                     .unwrap_or_else(|| panic!("Invalid mime type: {mime_type}"));
 
-                PipeWriter::from(fd).write_all(&data[pos].data).unwrap();
+                if let Some(sender) = state.hold_clipboard_pipe.take() {
+                    sender.send(fd).unwrap();
+                    return;
+                }
+                match PipeWriter::from(fd).write_all(&data[pos].data) {
+                    Ok(()) => {}
+                    Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => panic!("Failed to write paste data: {e:?}"),
+                }
             }
             wl_data_offer::Request::Destroy => {}
             other => todo!("unhandled request: {other:?}"),

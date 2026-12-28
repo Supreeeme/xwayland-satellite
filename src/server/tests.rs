@@ -4,8 +4,8 @@ use crate::xstate::{SetState, WinSize, WmName};
 use crate::{XConnection, timespec_from_millis};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::collections::HashMap;
-use std::io::Write;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::io::{Read, Write};
+use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use testwl::{SendDataForMimeFn, SurfaceRole};
@@ -1571,23 +1571,11 @@ fn copy_from_wayland<T: SelectionTest>() {
         .new_selection::<T::SelectionType>()
         .expect("No new selection");
     for mime in &mimes {
-        let data = std::thread::scope(|s| {
-            // receive requires a queue flush - dispatch testwl from another thread
-            s.spawn(|| {
-                let pollfd = unsafe { BorrowedFd::borrow_raw(f.testwl.poll_fd().as_raw_fd()) };
-                let mut pollfd = [PollFd::from_borrowed_fd(pollfd, PollFlags::IN)];
-                let timeout = timespec_from_millis(100);
-                if poll(&mut pollfd, Some(&timeout)).unwrap() == 0 {
-                    panic!("Did not get events for testwl!");
-                }
-                f.testwl.dispatch();
-                while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
-                    f.testwl.dispatch();
-                }
-            });
-            selection.receive(mime.mime_type.clone(), &f.satellite)
-        });
-        f.run();
+        let mut pipe = selection.receive_async(mime.mime_type.clone()).unwrap();
+        f.satellite.queue.flush().unwrap();
+        f.testwl.dispatch();
+        let mut data = Vec::new();
+        pipe.read_to_end(&mut data).unwrap();
         assert_eq!(data, mime.data);
     }
 }
@@ -1632,23 +1620,11 @@ fn selection_x11_then_wayland<T: SelectionTest>() {
         .new_selection::<T::SelectionType>()
         .expect("No new selection");
     for mime in &waylanddata {
-        let data = std::thread::scope(|s| {
-            // receive requires a queue flush - dispatch testwl from another thread
-            s.spawn(|| {
-                let pollfd = unsafe { BorrowedFd::borrow_raw(f.testwl.poll_fd().as_raw_fd()) };
-                let mut pollfd = [PollFd::from_borrowed_fd(pollfd, PollFlags::IN)];
-                let timeout = timespec_from_millis(100);
-                if poll(&mut pollfd, Some(&timeout)).unwrap() == 0 {
-                    panic!("Did not get events for testwl!");
-                }
-                f.testwl.dispatch();
-                while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
-                    f.testwl.dispatch();
-                }
-            });
-            selection.receive(mime.mime_type.clone(), &f.satellite)
-        });
-        f.run();
+        let mut pipe = selection.receive_async(mime.mime_type.clone()).unwrap();
+        f.satellite.queue.flush().unwrap();
+        f.testwl.dispatch();
+        let mut data = Vec::new();
+        pipe.read_to_end(&mut data).unwrap();
         assert_eq!(data, mime.data);
     }
 }

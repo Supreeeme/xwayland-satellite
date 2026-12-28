@@ -249,17 +249,23 @@ pub fn main(mut data: impl RunData) -> Option<()> {
             continue;
         }
 
-        match poll(&mut fds, None) {
-            Ok(_) => {
-                if !fds[3].revents().is_empty() {
-                    let status = xwayland_exit_code(&mut quit_rx);
-                    if status != ExitStatus::default() {
-                        error!("Xwayland exited early with {status}");
-                    }
-                    return None;
-                }
+        let is_quit = match xstate.poll_events([
+            PollFd::from_borrowed_fd(server_fd, PollFlags::IN),
+            PollFd::new(&xsock_wl, PollFlags::IN),
+            PollFd::from_borrowed_fd(display_fd, PollFlags::IN),
+            PollFd::new(&quit_rx, PollFlags::IN),
+        ]) {
+            Ok(quit) => quit,
+            Err(error) if error == rustix::io::Errno::INTR => continue,
+            Err(error) => panic!("Poll failed: {error:?}"),
+        };
+
+        if is_quit {
+            let status = xwayland_exit_code(&mut quit_rx);
+            if status != ExitStatus::default() {
+                error!("Xwayland exited early with {status}");
             }
-            Err(other) => panic!("Poll failed: {other:?}"),
+            return None;
         }
     }
 }

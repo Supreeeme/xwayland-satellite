@@ -215,7 +215,7 @@ impl XState {
         }
 
         let wm_window = connection.generate_id();
-        let selection_state = SelectionState::new(&connection, root, &atoms);
+        let selection_state = SelectionState::new(&connection, wm_window, &atoms);
         let window_atoms = WindowTypes::intern_all(&connection).unwrap();
         let settings = Settings::new(&connection, &atoms, root);
         // maximum-request-length is returned in units of 4 bytes.
