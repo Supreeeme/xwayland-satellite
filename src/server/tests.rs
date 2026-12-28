@@ -9,7 +9,7 @@ use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use testwl::{SelectionKind, SurfaceRole};
+use testwl::{SelectionBackend, SelectionKind, SurfaceRole};
 use wayland_client::{
     Connection, Proxy, WEnum,
     backend::{Backend, ObjectData, ObjectId, WaylandError, protocol::Message},
@@ -1475,7 +1475,20 @@ macro_rules! selection_tests {
     };
 }
 
-selection_tests!(copy_from_x11, copy_from_wayland, x11_then_wayland);
+selection_tests!(
+    copy_from_x11,
+    copy_from_x11_without_focus,
+    copy_from_x11_after_focus_lost,
+    copy_from_x11_without_ext_data_control,
+    selection_replacement_keeps_ext,
+    copy_from_wayland,
+    x11_then_wayland,
+    wayland_offer_after_x11_write_without_refocus,
+    cancelled_control_source_allows_wayland_offer,
+    offer_before_cancel,
+    echo_and_cancel_before_replacement,
+    own_control_selection_echo_is_ignored,
+);
 
 fn selection_data(text: &[u8]) -> Vec<testwl::PasteData> {
     vec![
@@ -1498,13 +1511,70 @@ fn core_selection_fixture() -> TestFixture<FakeXConnection> {
     f
 }
 
+fn unfocused_fixture() -> TestFixture<FakeXConnection> {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.create_toplevel(&comp, Window::new(1));
+    f.testwl.unfocus_toplevel();
+    f.run();
+    assert_eq!(f.testwl.get_focused(), None);
+    assert!(f.satellite.last_kb_serial.is_some());
+    f
+}
+
+// Keep the X11 owner alive until the test replaces or reads its selection.
+fn publish_x11<T: SelectionTest>(
+    f: &mut TestFixture<FakeXConnection>,
+    text: &[u8],
+) -> Rc<Vec<testwl::PasteData>> {
+    let source = Rc::new(selection_data(text));
+    f.satellite.set_selection_source::<T>(&source);
+    f.run();
+    assert_eq!(
+        f.testwl.source_backend(T::SELECTION),
+        Some(SelectionBackend::ExtDataControl)
+    );
+    source
+}
+
 fn copy_from_x11<T: SelectionTest>() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     f.create_toplevel(&comp, Window::new(1));
-    let source = Rc::new(selection_data(b"from X11"));
+    let source = publish_x11::<T>(&mut f, b"focused");
+    check_paste::<T>(&mut f, &source);
+}
+
+fn copy_from_x11_without_focus<T: SelectionTest>() {
+    let (mut f, _comp) = TestFixture::new_with_compositor();
+    assert!(f.satellite.last_kb_serial.is_none());
+    let source = publish_x11::<T>(&mut f, b"before focus");
+    check_paste::<T>(&mut f, &source);
+}
+
+fn copy_from_x11_after_focus_lost<T: SelectionTest>() {
+    let mut f = unfocused_fixture();
+    let source = publish_x11::<T>(&mut f, b"after focus");
+    check_paste::<T>(&mut f, &source);
+}
+
+fn copy_from_x11_without_ext_data_control<T: SelectionTest>() {
+    let mut f = core_selection_fixture();
+    let source = Rc::new(selection_data(b"core"));
     f.satellite.set_selection_source::<T>(&source);
     f.run();
+    assert_eq!(
+        f.testwl.source_backend(T::SELECTION),
+        Some(SelectionBackend::Core)
+    );
     check_paste::<T>(&mut f, &source);
+}
+
+fn selection_replacement_keeps_ext<T: SelectionTest>() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let initial = publish_x11::<T>(&mut f, b"initial");
+    check_paste::<T>(&mut f, &initial);
+    f.create_toplevel(&comp, Window::new(1));
+    let replacement = publish_x11::<T>(&mut f, b"replacement");
+    check_paste::<T>(&mut f, &replacement);
 }
 
 fn check_paste<T: SelectionTest>(
@@ -1549,6 +1619,67 @@ fn receive_foreign_selection<T: SelectionTest>(
         f.run();
         assert_eq!(data, mime.data);
     }
+}
+
+fn wayland_offer_after_x11_write_without_refocus<T: SelectionTest>() {
+    let mut f = unfocused_fixture();
+    let _source = publish_x11::<T>(&mut f, b"X11");
+    for text in [b"first".as_slice(), b"second"] {
+        let data = selection_data(text);
+        f.testwl.set_control_offer(T::SELECTION, Some(data.clone()));
+        f.run();
+        f.run(); // Dispatch the replacement device's initial state after cancellation.
+        assert_eq!(f.testwl.get_focused(), None);
+        receive_foreign_selection::<T>(&mut f, &data);
+    }
+}
+
+fn cancelled_control_source_allows_wayland_offer<T: SelectionTest>() {
+    let mut f = unfocused_fixture();
+    let _source = publish_x11::<T>(&mut f, b"X11");
+    f.testwl.set_control_offer(T::SELECTION, None);
+    f.run();
+    f.run();
+    let data = selection_data(b"after cancellation");
+    f.testwl.set_control_offer(T::SELECTION, Some(data.clone()));
+    f.run();
+    receive_foreign_selection::<T>(&mut f, &data);
+}
+
+fn offer_before_cancel<T: SelectionTest>() {
+    let (mut f, _comp) = TestFixture::new_with_compositor();
+    let _source = publish_x11::<T>(&mut f, b"X11");
+    let data = selection_data(b"Wayland");
+    f.testwl
+        .send_control_offer(T::SELECTION, Some(data.clone()));
+    f.run();
+    f.testwl.cancel_previous_source(T::SELECTION);
+    f.run();
+    f.run();
+    receive_foreign_selection::<T>(&mut f, &data);
+}
+
+fn echo_and_cancel_before_replacement<T: SelectionTest>() {
+    let (mut f, _comp) = TestFixture::new_with_compositor();
+    let _source = publish_x11::<T>(&mut f, b"X11");
+    f.testwl.announce_control_selection(T::SELECTION);
+    f.testwl.cancel_previous_source(T::SELECTION);
+    f.run();
+    assert!(f.satellite.new_selection::<T>().is_none());
+    let data = selection_data(b"Wayland");
+    f.testwl.set_control_offer(T::SELECTION, Some(data.clone()));
+    f.run();
+    receive_foreign_selection::<T>(&mut f, &data);
+}
+
+fn own_control_selection_echo_is_ignored<T: SelectionTest>() {
+    let mut f = unfocused_fixture();
+    let source = publish_x11::<T>(&mut f, &vec![0x5a; 1024 * 1024]);
+    f.testwl.announce_control_selection(T::SELECTION);
+    f.run();
+    f.run();
+    assert!(f.satellite.new_selection::<T>().is_none());
+    check_paste::<T>(&mut f, &source);
 }
 
 fn copy_from_wayland<T: SelectionTest>() {
