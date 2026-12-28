@@ -1,5 +1,5 @@
 use super::{InnerServerState, NoConnection, ServerState, WindowDims, selection::Clipboard};
-use crate::server::selection::{Primary, SelectionType};
+use crate::server::selection::{Primary, SelectionType, SelectionUpdate};
 use crate::xstate::{SetState, WinSize, WmName};
 use crate::{XConnection, timespec_from_millis};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -1592,7 +1592,9 @@ fn receive_foreign_selection<T: SelectionTest>(
     f: &mut TestFixture<FakeXConnection>,
     mimes: &[testwl::PasteData],
 ) {
-    let selection = f.satellite.new_selection::<T>().expect("No new selection");
+    let Some(SelectionUpdate::Set(selection)) = f.satellite.take_selection_update::<T>() else {
+        panic!("Expected a new selection");
+    };
 
     for mime in mimes {
         let data = {
@@ -1665,7 +1667,7 @@ fn echo_and_cancel_before_replacement<T: SelectionTest>() {
     f.testwl.announce_control_selection(T::SELECTION);
     f.testwl.cancel_previous_source(T::SELECTION);
     f.run();
-    assert!(f.satellite.new_selection::<T>().is_none());
+    assert!(f.satellite.take_selection_update::<T>().is_none());
     let data = selection_data(b"Wayland");
     f.testwl.set_control_offer(T::SELECTION, Some(data.clone()));
     f.run();
@@ -1678,7 +1680,7 @@ fn own_control_selection_echo_is_ignored<T: SelectionTest>() {
     f.testwl.announce_control_selection(T::SELECTION);
     f.run();
     f.run();
-    assert!(f.satellite.new_selection::<T>().is_none());
+    assert!(f.satellite.take_selection_update::<T>().is_none());
     check_paste::<T>(&mut f, &source);
 }
 
@@ -3045,8 +3047,10 @@ fn quick_empty_data_offer() {
     f.testwl.empty_data_offer();
     f.run();
 
-    let selection = f.satellite.new_selection::<Clipboard>();
-    assert!(selection.is_none());
+    assert!(matches!(
+        f.satellite.take_selection_update::<Clipboard>(),
+        Some(SelectionUpdate::Clear)
+    ));
 }
 
 #[test]

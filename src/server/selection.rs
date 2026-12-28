@@ -274,13 +274,6 @@ impl<S: X11Selection> InnerServerState<S> {
             .pending
             .take()
     }
-
-    pub(crate) fn new_selection<T: SelectionType>(&mut self) -> Option<ForeignSelection<T>> {
-        match self.take_selection_update::<T>()? {
-            SelectionUpdate::Set(offer) => Some(offer),
-            SelectionUpdate::Clear => None,
-        }
-    }
 }
 
 pub struct ForeignSelection<T: SelectionType> {

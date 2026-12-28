@@ -1301,6 +1301,81 @@ fn copy_from_x11() {
 }
 
 #[test]
+fn clear_bridged_selection() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    f.map_as_toplevel(&mut connection, window);
+
+    let contents = vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data: b"hello".to_vec(),
+    }];
+    let clipboard = connection.atoms.clipboard;
+    let primary = connection.atoms.primary;
+    let owner = connection.wm_window;
+
+    // Start with an X client so the bridge has a real selection timestamp,
+    // not CurrentTime, when Wayland takes over and subsequently clears it.
+    connection.set_selection_owner(window, clipboard);
+    let request = connection.await_selection_request();
+    assert_eq!(request.target(), connection.atoms.targets);
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        &[connection.atoms.mime1],
+    );
+    connection.send_selection_notify(&request);
+    f.wait_and_dispatch();
+    assert!(!f.testwl.source_mimes(Clipboard).is_empty());
+
+    let wait_for_owner = |f: &mut Fixture, selection, expected| {
+        let start = std::time::Instant::now();
+        loop {
+            f.testwl.dispatch();
+            let actual = connection
+                .get_reply(&x::GetSelectionOwner { selection })
+                .owner();
+            if actual == expected {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "{selection:?}: expected {expected:?}, got {actual:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    f.testwl
+        .set_control_offer(Clipboard, Some(contents.clone()));
+    f.testwl.set_control_offer(Primary, Some(contents.clone()));
+    wait_for_owner(&mut f, clipboard, owner);
+    wait_for_owner(&mut f, primary, owner);
+    f.testwl.set_control_offer(Clipboard, None);
+    wait_for_owner(&mut f, clipboard, x::WINDOW_NONE);
+    wait_for_owner(&mut f, primary, owner);
+
+    f.testwl.set_control_offer(Clipboard, Some(contents));
+    wait_for_owner(&mut f, clipboard, owner);
+    // Queue a clear while the bridge cannot touch X, then give CLIPBOARD to an
+    // X client. Clearing PRIMARY afterwards confirms the bridge processed the
+    // preceding clipboard notification before we check who still owns it.
+    connection
+        .send_and_check_request(&x::GrabServer {})
+        .unwrap();
+    f.testwl.set_control_offer(Clipboard, None);
+    connection.set_selection_owner(window, clipboard);
+    connection
+        .send_and_check_request(&x::UngrabServer {})
+        .unwrap();
+    f.testwl.set_control_offer(Primary, None);
+    wait_for_owner(&mut f, primary, x::WINDOW_NONE);
+    connection.verify_clipboard_owner(window);
+}
+
+#[test]
 fn copy_from_wayland() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);

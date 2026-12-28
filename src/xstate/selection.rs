@@ -1,5 +1,7 @@
 use super::{XState, get_atom_name};
-use crate::server::selection::{Clipboard, ForeignSelection, Primary, SelectionType};
+use crate::server::selection::{
+    Clipboard, ForeignSelection, Primary, SelectionType, SelectionUpdate,
+};
 use crate::{RealServerState, X11Selection};
 use log::{debug, error, warn};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -343,8 +345,13 @@ impl<T: SelectionType> SelectionData<T> {
         &mut self,
         connection: &xcb::Connection,
         wm_window: x::Window,
-        selection: ForeignSelection<T>,
+        update: SelectionUpdate<ForeignSelection<T>>,
     ) {
+        let SelectionUpdate::Set(selection) = update else {
+            self.clear_wayland_owner(connection, wm_window);
+            return;
+        };
+
         let intern = |name: &str| {
             connection
                 .wait_for_reply(connection.send_request(&x::InternAtom {
@@ -374,6 +381,34 @@ impl<T: SelectionType> SelectionData<T> {
             }));
             debug!("{:?} set from Wayland", T::KIND);
         }
+    }
+
+    fn clear_wayland_owner(&mut self, connection: &xcb::Connection, wm_window: x::Window) {
+        if !matches!(self.current_selection, Some(CurrentSelection::Wayland(_))) {
+            return;
+        }
+        self.current_selection = None;
+        // An X client may have claimed ownership since we last dispatched XFixes.
+        // Make the ownership check and release atomic with respect to other clients.
+        connection.send_request(&x::GrabServer {});
+        match connection.wait_for_reply(connection.send_request(&x::GetSelectionOwner {
+            selection: self.atom,
+        })) {
+            Ok(reply) if reply.owner() == wm_window => {
+                connection.send_request(&x::SetSelectionOwner {
+                    owner: x::WINDOW_NONE,
+                    selection: self.atom,
+                    // Release with the same timestamp we used to claim ownership.
+                    // CurrentTime would advance the server's last-change time past
+                    // the cached X11 timestamp, so it would ignore subsequent claims.
+                    time: self.last_selection_timestamp,
+                });
+            }
+            Err(error) => warn!("Could not query selection owner: {error:?}"),
+            _ => {}
+        }
+        connection.send_request(&x::UngrabServer {});
+        let _ = connection.flush();
     }
 
     fn wayland_selection_mut(&mut self) -> Option<&mut WaylandSelection<T>> {
@@ -688,20 +723,21 @@ impl SelectionState {
 }
 
 impl XState {
-    pub(crate) fn set_clipboard(&mut self, selection: ForeignSelection<Clipboard>) {
+    pub(crate) fn set_clipboard(&mut self, update: SelectionUpdate<ForeignSelection<Clipboard>>) {
         self.selection_state.clipboard.update_from_wayland(
             &self.connection,
             self.wm_window,
-            selection,
+            update,
         );
     }
 
-    pub(crate) fn set_primary_selection(&mut self, selection: ForeignSelection<Primary>) {
-        self.selection_state.primary.update_from_wayland(
-            &self.connection,
-            self.wm_window,
-            selection,
-        );
+    pub(crate) fn set_primary_selection(
+        &mut self,
+        update: SelectionUpdate<ForeignSelection<Primary>>,
+    ) {
+        self.selection_state
+            .primary
+            .update_from_wayland(&self.connection, self.wm_window, update);
     }
 
     pub(super) fn handle_selection_event(
@@ -831,6 +867,10 @@ impl XState {
 
                         let data = get_selection_data!(x);
 
+                        if e.owner() == x::WINDOW_NONE {
+                            data.selection_clear();
+                            return true;
+                        }
                         data.handle_new_owner(
                             &self.connection,
                             self.wm_window,
@@ -842,7 +882,7 @@ impl XState {
                     xcb::xfixes::SelectionEvent::SelectionClientClose
                     | xcb::xfixes::SelectionEvent::SelectionWindowDestroy => {
                         debug!("Selection owner destroyed, selection will be unset");
-                        self.selection_state.clipboard.current_selection = None;
+                        get_selection_data!(x).selection_clear();
                     }
                 },
                 x if x == self.atoms.xsettings => match e.subtype() {
