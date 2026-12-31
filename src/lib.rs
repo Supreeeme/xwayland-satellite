@@ -140,7 +140,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
         ExitStatus::from_raw(i32::from_ne_bytes(data))
     }
 
-    let connection = match poll(&mut ready_fds, None) {
+    let connection = match rustix::io::retry_on_intr(|| poll(&mut ready_fds, None)) {
         Ok(_) => {
             if !ready_fds[1].revents().is_empty() {
                 let status = xwayland_exit_code(&mut finish_rx);
@@ -177,7 +177,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
     ];
 
     loop {
-        match poll(&mut fds, None) {
+        match rustix::io::retry_on_intr(|| poll(&mut fds, None)) {
             Ok(_) => {
                 if !fds[3].revents().is_empty() {
                     let status = xwayland_exit_code(&mut quit_rx);
@@ -249,7 +249,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
             continue;
         }
 
-        match poll(&mut fds, None) {
+        match rustix::io::retry_on_intr(|| poll(&mut fds, None)) {
             Ok(_) => {
                 if !fds[3].revents().is_empty() {
                     let status = xwayland_exit_code(&mut quit_rx);
