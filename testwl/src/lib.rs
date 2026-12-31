@@ -114,6 +114,7 @@ pub struct SurfaceData {
     pub fractional: Option<WpFractionalScaleV1>,
     pub viewport: Option<Viewport>,
     pub moving: bool,
+    pub frame_requests: usize,
     pub resizing: Option<xdg_toplevel::ResizeEdge>,
 }
 
@@ -1940,6 +1941,7 @@ impl Dispatch<WlCompositor, ()> for State {
                         fractional: None,
                         viewport: None,
                         moving: false,
+                        frame_requests: 0,
                         resizing: None,
                     },
                 );
@@ -2007,6 +2009,7 @@ impl Dispatch<WlSurface, ()> for State {
                 // XXX: calling done immediately will cause wayland_backend to panic,
                 // report upstream
                 state.callbacks.push(data_init.init(callback, ()));
+                data.frame_requests += 1;
             }
             DamageBuffer {
                 x,
