@@ -2779,6 +2779,41 @@ fn toplevel_size_limits_scaled() {
 }
 
 #[test]
+fn toplevel_size_limits_never_negative() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, window);
+
+    f.satellite.set_size_hints(
+        window,
+        super::WmNormalHints {
+            min_size: Some(WinSize {
+                width: -1,
+                height: 50,
+            }),
+            max_size: Some(WinSize {
+                width: 100,
+                height: -1,
+            }),
+        },
+    );
+    f.run();
+
+    let toplevel = f.testwl.get_surface_data(id).unwrap().toplevel();
+    assert_eq!(toplevel.min_size, Some(testwl::Vec2 { x: 0, y: 50 }));
+    assert_eq!(toplevel.max_size, Some(testwl::Vec2 { x: 100, y: 0 }));
+
+    f.testwl
+        .force_decoration_mode(id, zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    f.testwl.configure_toplevel(id, 100, 100, vec![]);
+    f.run();
+
+    let toplevel = f.testwl.get_surface_data(id).unwrap().toplevel();
+    assert_eq!(toplevel.min_size, Some(testwl::Vec2 { x: 0, y: 75 }));
+    assert_eq!(toplevel.max_size, Some(testwl::Vec2 { x: 100, y: 0 }));
+}
+
+#[test]
 fn subpopup_positioning() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});

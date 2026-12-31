@@ -515,19 +515,23 @@ pub(super) fn update_size_hints(data: &ToplevelData, hints: &WmNormalHints, scal
     } else {
         0
     };
+    // X11 apps can set negative sizes, but they are a protocol error here.
+    let to_logical = |size: i32| (size.max(0) as f64 / scale) as i32;
     if let Some(min_size) = &hints.min_size {
         data.toplevel.set_min_size(
-            (min_size.width as f64 / scale) as i32,
-            ((min_size.height as f64 / scale) as i32).saturating_add(decorations_height),
+            to_logical(min_size.width),
+            to_logical(min_size.height).saturating_add(decorations_height),
         );
     } else {
         data.toplevel.set_min_size(0, 0);
     }
     if let Some(max_size) = &hints.max_size {
-        data.toplevel.set_max_size(
-            (max_size.width as f64 / scale) as i32,
-            ((max_size.height as f64 / scale) as i32).saturating_add(decorations_height),
-        );
+        let max_height = match to_logical(max_size.height) {
+            0 => 0, // no limit
+            height => height.saturating_add(decorations_height),
+        };
+        data.toplevel
+            .set_max_size(to_logical(max_size.width), max_height);
     } else {
         data.toplevel.set_max_size(0, 0);
     }
