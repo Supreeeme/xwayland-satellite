@@ -248,6 +248,7 @@ struct ToplevelData {
 struct PopupData {
     popup: XdgPopup,
     positioner: XdgPositioner,
+    parent_titlebar_height: i32,
     xdg: XdgSurfaceData,
 }
 
@@ -1640,6 +1641,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             xdg.id()
         );
 
+        let parent_width = (parent_dims.width as f64 / initial_scale).ceil() as i32;
+        // The window geometry of the parent includes the titlebar we draw above its surface.
+        let has_titlebar = matches!(
+            parent_role,
+            SurfaceRole::Toplevel(Some(toplevel))
+                if toplevel.decoration.satellite.as_ref()
+                    .is_some_and(|d| d.will_draw_decorations(parent_width))
+        );
+        let parent_titlebar_height = if has_titlebar {
+            DecorationsDataSatellite::TITLEBAR_HEIGHT
+        } else {
+            0
+        };
+
         let positioner = self.xdg_wm_base.create_positioner(&self.qh, ());
         positioner.set_size(
             1.max((window.attrs.dims.width as f64 / initial_scale).ceil() as i32),
@@ -1652,9 +1667,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         positioner.set_gravity(Gravity::BottomRight);
         positioner.set_anchor_rect(
             0,
-            0,
-            (parent_window.attrs.dims.width as f64 / initial_scale).ceil() as i32,
-            (parent_window.attrs.dims.height as f64 / initial_scale).ceil() as i32,
+            parent_titlebar_height,
+            parent_width,
+            (parent_dims.height as f64 / initial_scale).ceil() as i32,
         );
         positioner
             .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
@@ -1668,6 +1683,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         PopupData {
             popup,
             positioner,
+            parent_titlebar_height,
             xdg: XdgSurfaceData {
                 surface: xdg,
                 configured: false,

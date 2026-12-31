@@ -3214,6 +3214,40 @@ fn client_side_decorations() {
 }
 
 #[test]
+fn popup_below_client_side_decorations() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let toplevel = Window::new(1);
+    let (_, toplevel_id) = f.create_toplevel(&comp, toplevel);
+    f.testwl
+        .force_decoration_mode(toplevel_id, zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    f.testwl.configure_toplevel(toplevel_id, 100, 100, vec![]);
+    f.run();
+
+    let popup = Window::new(2);
+    let (_, popup_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(popup, toplevel, toplevel_id)
+            .x(10)
+            .y(20)
+            .check_size_and_pos(false),
+    );
+    let pos = &f
+        .testwl
+        .get_surface_data(popup_id)
+        .unwrap()
+        .popup()
+        .positioner_state;
+    assert_eq!(pos.offset, testwl::Vec2 { x: 10, y: 20 });
+    assert_eq!(
+        pos.anchor_rect.as_ref().unwrap().offset,
+        testwl::Vec2 { x: 0, y: 25 }
+    );
+
+    let dims = f.connection().window(popup).dims;
+    assert_eq!((dims.x, dims.y), (10, 20));
+}
+
+#[test]
 fn client_side_decorations_fractional_scale() {
     use super::decoration::DecorationsDataSatellite;
 
