@@ -97,6 +97,9 @@ pub fn main(mut data: impl RunData) -> Option<()> {
     let mut xwayland = xwayland
         .args([
             "-rootless",
+            // If satellite is killed with no X11 client left, Xwayland would start over and
+            // reconnect to WAYLAND_DISPLAY, which the next satellite may already listen on.
+            "-noreset",
             "-force-xrandr-emulation",
             "-wm",
             &xsock_xwl.as_raw_fd().to_string(),
