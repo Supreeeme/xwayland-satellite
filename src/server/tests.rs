@@ -2848,6 +2848,75 @@ fn transient_for_toplevel() {
 }
 
 #[test]
+fn transient_for_unmapped_group_leader() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let data = || WindowData {
+        mapped: true,
+        dims: WindowDims {
+            width: 50,
+            height: 50,
+            ..Default::default()
+        },
+        fullscreen: false,
+    };
+    let leader = Window::new(1);
+    f.new_window(leader, false, data());
+    let hints = super::WmHints {
+        window_group: Some(leader),
+        accepts_input: true,
+    };
+
+    let mut next_window = 10;
+    let mut open_dialog_with_focus = |f: &mut TestFixture<_>, focused| {
+        f.testwl.focus_toplevel(focused);
+        f.run();
+        let dialog = Window::new(next_window);
+        next_window += 1;
+        let (buffer, surface) = comp.create_surface();
+        f.new_window(dialog, false, data());
+        f.satellite.set_win_hints(dialog, hints);
+        f.satellite.set_transient_for(dialog, leader);
+        f.map_window(&comp, dialog, &surface.obj, &buffer);
+        f.run();
+        let id = f.check_new_surface();
+        let dialog_data = f.testwl.get_surface_data(id).unwrap();
+        (id, dialog_data.toplevel().parent.clone())
+    };
+    let toplevel = |f: &TestFixture<_>, id| {
+        let data = f.testwl.get_surface_data(id).unwrap();
+        Some(data.toplevel().toplevel.clone())
+    };
+
+    let (_, main1_id) = f.create_toplevel(&comp, Window::new(2));
+    f.satellite.set_win_hints(Window::new(2), hints);
+    let (_, other_id) = f.create_toplevel(&comp, Window::new(3));
+
+    // An unrelated window is focused, but the group only has one main window.
+    let (dialog_id, parent) = open_dialog_with_focus(&mut f, other_id);
+    assert_eq!(parent, toplevel(&f, main1_id));
+
+    // The already open dialog does not make that ambiguous.
+    let (_, parent) = open_dialog_with_focus(&mut f, other_id);
+    assert_eq!(parent, toplevel(&f, main1_id));
+
+    let main2 = Window::new(4);
+    let (_, main2_id) = f.create_toplevel(&comp, main2);
+    f.satellite.set_win_hints(main2, hints);
+    for focused in [main1_id, main2_id, dialog_id] {
+        let (_, parent) = open_dialog_with_focus(&mut f, focused);
+        assert_eq!(parent, toplevel(&f, focused));
+    }
+
+    // Several main windows and none of the group focused: don't guess.
+    let (_, parent) = open_dialog_with_focus(&mut f, other_id);
+    assert_eq!(parent, None);
+
+    f.satellite.unmap_window(main2);
+    let (_, parent) = open_dialog_with_focus(&mut f, other_id);
+    assert_eq!(parent, toplevel(&f, main1_id));
+}
+
+#[test]
 fn touch_fractional_scale() {
     let mut f = TestFixture::new_pre_connect(|testwl| {
         testwl.enable_fractional_scale();
