@@ -1,14 +1,15 @@
 use super::{InnerServerState, NoConnection, ServerState, WindowDims, selection::Clipboard};
-use crate::server::selection::{Primary, SelectionType};
+use crate::server::selection::{Primary, SelectionType, SelectionUpdate};
 use crate::xstate::{SetState, WinSize, WmName};
 use crate::{XConnection, timespec_from_millis};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use testwl::{SendDataForMimeFn, SurfaceRole};
+use testwl::{SelectionBackend, SelectionKind, SurfaceRole};
 use wayland_client::{
     Connection, Proxy, WEnum,
     backend::{Backend, ObjectData, ObjectId, WaylandError, protocol::Message},
@@ -231,10 +232,10 @@ impl super::XConnection for FakeXConnection {
     #[track_caller]
     fn focus_window(&mut self, window: Window, _output_name: Option<String>) {
         assert!(
-            self.windows.contains_key(&window),
+            window == x::WINDOW_NONE || self.windows.contains_key(&window),
             "Unknown window: {window:?}"
         );
-        self.focused_window = window.into();
+        self.focused_window = (window != x::WINDOW_NONE).then_some(window);
     }
 
     #[track_caller]
@@ -1453,204 +1454,257 @@ fn splash_window_fixed_size() {
     assert_eq!(toplevel.max_size, Some(testwl::Vec2 { x: 200, y: 150 }));
 }
 
-trait SelectionTest {
-    type SelectionType: SelectionType;
-    fn mimes(testwl: &mut testwl::Server) -> Vec<String>;
-    fn paste_data(
-        testwl: &mut testwl::Server,
-        send_data: impl SendDataForMimeFn,
-    ) -> Vec<testwl::PasteData>;
-    fn create_offer(testwl: &mut testwl::Server, data: Vec<testwl::PasteData>);
+trait SelectionTest: SelectionType {
+    const SELECTION: SelectionKind;
+}
+impl SelectionTest for Clipboard {
+    const SELECTION: SelectionKind = SelectionKind::Clipboard;
+}
+impl SelectionTest for Primary {
+    const SELECTION: SelectionKind = SelectionKind::Primary;
 }
 
 macro_rules! selection_tests {
-    ($name:ident, $selection_type:ty, $get_mime_fn:ident, $get_paste_data_fn:ident, $create_offer_fn:ident) => {
-        impl SelectionTest for $selection_type {
-            type SelectionType = $selection_type;
-            fn mimes(testwl: &mut testwl::Server) -> Vec<String> {
-                testwl.$get_mime_fn()
-            }
-            fn paste_data(
-                testwl: &mut testwl::Server,
-                send_data: impl SendDataForMimeFn,
-            ) -> Vec<testwl::PasteData> {
-                testwl.$get_paste_data_fn(send_data)
-            }
-            fn create_offer(testwl: &mut testwl::Server, data: Vec<testwl::PasteData>) {
-                testwl.$create_offer_fn(data);
-            }
+    ($($test:ident),+ $(,)?) => {
+        mod clipboard {
+            $(#[test] fn $test() { super::$test::<super::Clipboard>(); })+
         }
-
-        mod $name {
-            use super::*;
-            #[test]
-            fn copy_from_x11() {
-                super::copy_from_x11::<$selection_type>();
-            }
-
-            #[test]
-            fn copy_from_wayland() {
-                super::copy_from_wayland::<$selection_type>();
-            }
-
-            #[test]
-            fn x11_then_wayland() {
-                super::selection_x11_then_wayland::<$selection_type>();
-            }
+        mod primary {
+            $(#[test] fn $test() { super::$test::<super::Primary>(); })+
         }
     };
 }
 
 selection_tests!(
-    clipboard,
-    Clipboard,
-    data_source_mimes,
-    clipboard_paste_data,
-    create_data_offer
+    copy_from_x11,
+    copy_from_x11_without_focus,
+    copy_from_x11_after_focus_lost,
+    copy_from_x11_without_ext_data_control,
+    selection_replacement_keeps_ext,
+    copy_from_wayland,
+    x11_then_wayland,
+    wayland_offer_after_x11_write_without_refocus,
+    cancelled_control_source_allows_wayland_offer,
+    offer_before_cancel,
+    echo_and_cancel_before_replacement,
+    own_control_selection_echo_is_ignored,
 );
-selection_tests!(
-    primary,
-    Primary,
-    primary_source_mimes,
-    primary_paste_data,
-    create_primary_offer
-);
+
+fn selection_data(text: &[u8]) -> Vec<testwl::PasteData> {
+    vec![
+        testwl::PasteData {
+            mime_type: "text/plain".into(),
+            data: text.to_vec(),
+        },
+        testwl::PasteData {
+            mime_type: "application/octet-stream".into(),
+            data: vec![0, 1, 2, 255],
+        },
+    ]
+}
+
+fn core_selection_fixture() -> TestFixture<FakeXConnection> {
+    let mut f = TestFixture::new_pre_connect(|testwl| testwl.disable_ext_data_control_global());
+    let comp = f.compositor();
+    TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
+    f.create_toplevel(&comp, Window::new(1));
+    f
+}
+
+fn unfocused_fixture() -> TestFixture<FakeXConnection> {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.create_toplevel(&comp, Window::new(1));
+    f.testwl.unfocus_toplevel();
+    f.run();
+    assert_eq!(f.testwl.get_focused(), None);
+    assert!(f.satellite.last_kb_serial.is_some());
+    f
+}
+
+// Keep the X11 owner alive until the test replaces or reads its selection.
+fn publish_x11<T: SelectionTest>(
+    f: &mut TestFixture<FakeXConnection>,
+    text: &[u8],
+) -> Rc<Vec<testwl::PasteData>> {
+    let source = Rc::new(selection_data(text));
+    f.satellite.set_selection_source::<T>(&source);
+    f.run();
+    assert_eq!(
+        f.testwl.source_backend(T::SELECTION),
+        Some(SelectionBackend::ExtDataControl)
+    );
+    source
+}
 
 fn copy_from_x11<T: SelectionTest>() {
     let (mut f, comp) = TestFixture::new_with_compositor();
-    let win = Window::new(1);
-    let (_surface, _id) = f.create_toplevel(&comp, win);
+    f.create_toplevel(&comp, Window::new(1));
+    let source = publish_x11::<T>(&mut f, b"focused");
+    check_paste::<T>(&mut f, &source);
+}
 
-    let mimes = std::rc::Rc::new(vec![
-        testwl::PasteData {
-            mime_type: "text".to_string(),
-            data: b"abc".to_vec(),
-        },
-        testwl::PasteData {
-            mime_type: "data".to_string(),
-            data: vec![1, 2, 3, 4, 6, 10],
-        },
-    ]);
+fn copy_from_x11_without_focus<T: SelectionTest>() {
+    let (mut f, _comp) = TestFixture::new_with_compositor();
+    assert!(f.satellite.last_kb_serial.is_none());
+    let source = publish_x11::<T>(&mut f, b"before focus");
+    check_paste::<T>(&mut f, &source);
+}
 
-    f.satellite.set_selection_source::<T::SelectionType>(&mimes);
+fn copy_from_x11_after_focus_lost<T: SelectionTest>() {
+    let mut f = unfocused_fixture();
+    let source = publish_x11::<T>(&mut f, b"after focus");
+    check_paste::<T>(&mut f, &source);
+}
+
+fn copy_from_x11_without_ext_data_control<T: SelectionTest>() {
+    let mut f = core_selection_fixture();
+    let source = Rc::new(selection_data(b"core"));
+    f.satellite.set_selection_source::<T>(&source);
     f.run();
+    assert_eq!(
+        f.testwl.source_backend(T::SELECTION),
+        Some(SelectionBackend::Core)
+    );
+    check_paste::<T>(&mut f, &source);
+}
 
-    let server_mimes = T::mimes(&mut f.testwl);
-    for mime in mimes.iter() {
-        assert!(server_mimes.contains(&mime.mime_type));
-    }
+fn selection_replacement_keeps_ext<T: SelectionTest>() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let initial = publish_x11::<T>(&mut f, b"initial");
+    check_paste::<T>(&mut f, &initial);
+    f.create_toplevel(&comp, Window::new(1));
+    let replacement = publish_x11::<T>(&mut f, b"replacement");
+    check_paste::<T>(&mut f, &replacement);
+}
 
-    let data = T::paste_data(&mut f.testwl, |_, _| {
+fn check_paste<T: SelectionTest>(
+    f: &mut TestFixture<FakeXConnection>,
+    expected: &[testwl::PasteData],
+) {
+    let data = f.testwl.paste_data(T::SELECTION, |_, _| {
         f.satellite.run();
         true
     });
-    assert_eq!(*mimes, data);
+    assert_eq!(data, expected);
+}
+
+fn receive_foreign_selection<T: SelectionTest>(
+    f: &mut TestFixture<FakeXConnection>,
+    mimes: &[testwl::PasteData],
+) {
+    let Some(SelectionUpdate::Set(selection)) = f.satellite.take_selection_update::<T>() else {
+        panic!("Expected a new selection");
+    };
+
+    for mime in mimes {
+        let data = {
+            let satellite = &f.satellite;
+            let testwl = &mut f.testwl;
+            std::thread::scope(|s| {
+                // receive requires a queue flush - dispatch testwl from another thread
+                s.spawn(|| {
+                    let readable = |server: &mut testwl::Server| {
+                        let fd = PollFd::from_borrowed_fd(server.poll_fd(), PollFlags::IN);
+                        poll(&mut [fd], Some(&timespec_from_millis(100))).unwrap() > 0
+                    };
+                    assert!(readable(testwl), "Did not get events for testwl!");
+                    loop {
+                        testwl.dispatch();
+                        if !readable(testwl) {
+                            break;
+                        }
+                    }
+                });
+                selection.receive(mime.mime_type.clone(), satellite)
+            })
+        };
+        f.run();
+        assert_eq!(data, mime.data);
+    }
+}
+
+fn wayland_offer_after_x11_write_without_refocus<T: SelectionTest>() {
+    let mut f = unfocused_fixture();
+    let _source = publish_x11::<T>(&mut f, b"X11");
+    for text in [b"first".as_slice(), b"second"] {
+        let data = selection_data(text);
+        f.testwl.set_control_offer(T::SELECTION, Some(data.clone()));
+        f.run();
+        f.run(); // Dispatch the replacement device's initial state after cancellation.
+        assert_eq!(f.testwl.get_focused(), None);
+        receive_foreign_selection::<T>(&mut f, &data);
+    }
+}
+
+fn cancelled_control_source_allows_wayland_offer<T: SelectionTest>() {
+    let mut f = unfocused_fixture();
+    let _source = publish_x11::<T>(&mut f, b"X11");
+    f.testwl.set_control_offer(T::SELECTION, None);
+    f.run();
+    f.run();
+    let data = selection_data(b"after cancellation");
+    f.testwl.set_control_offer(T::SELECTION, Some(data.clone()));
+    f.run();
+    receive_foreign_selection::<T>(&mut f, &data);
+}
+
+fn offer_before_cancel<T: SelectionTest>() {
+    let (mut f, _comp) = TestFixture::new_with_compositor();
+    let _source = publish_x11::<T>(&mut f, b"X11");
+    let data = selection_data(b"Wayland");
+    f.testwl
+        .send_control_offer(T::SELECTION, Some(data.clone()));
+    f.run();
+    f.testwl.cancel_previous_source(T::SELECTION);
+    f.run();
+    f.run();
+    receive_foreign_selection::<T>(&mut f, &data);
+}
+
+fn echo_and_cancel_before_replacement<T: SelectionTest>() {
+    let (mut f, _comp) = TestFixture::new_with_compositor();
+    let _source = publish_x11::<T>(&mut f, b"X11");
+    f.testwl.announce_control_selection(T::SELECTION);
+    f.testwl.cancel_previous_source(T::SELECTION);
+    f.run();
+    assert!(f.satellite.take_selection_update::<T>().is_none());
+    let data = selection_data(b"Wayland");
+    f.testwl.set_control_offer(T::SELECTION, Some(data.clone()));
+    f.run();
+    receive_foreign_selection::<T>(&mut f, &data);
+}
+
+fn own_control_selection_echo_is_ignored<T: SelectionTest>() {
+    let mut f = unfocused_fixture();
+    let source = publish_x11::<T>(&mut f, &vec![0x5a; 1024 * 1024]);
+    f.testwl.announce_control_selection(T::SELECTION);
+    f.run();
+    f.run();
+    assert!(f.satellite.take_selection_update::<T>().is_none());
+    check_paste::<T>(&mut f, &source);
 }
 
 fn copy_from_wayland<T: SelectionTest>() {
-    let (mut f, comp) = TestFixture::new_with_compositor();
-    TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
-    let win = Window::new(1);
-    let (_surface, _id) = f.create_toplevel(&comp, win);
-
-    let mimes = vec![
-        testwl::PasteData {
-            mime_type: "text".to_string(),
-            data: b"abc".to_vec(),
-        },
-        testwl::PasteData {
-            mime_type: "data".to_string(),
-            data: vec![1, 2, 3, 4, 6, 10],
-        },
-    ];
-    T::create_offer(&mut f.testwl, mimes.clone());
+    let mut f = core_selection_fixture();
+    let mimes = selection_data(b"from Wayland");
+    f.testwl.create_offer(T::SELECTION, mimes.clone());
     f.run();
 
-    let selection = f
-        .satellite
-        .new_selection::<T::SelectionType>()
-        .expect("No new selection");
-    for mime in &mimes {
-        let data = std::thread::scope(|s| {
-            // receive requires a queue flush - dispatch testwl from another thread
-            s.spawn(|| {
-                let pollfd = unsafe { BorrowedFd::borrow_raw(f.testwl.poll_fd().as_raw_fd()) };
-                let mut pollfd = [PollFd::from_borrowed_fd(pollfd, PollFlags::IN)];
-                let timeout = timespec_from_millis(100);
-                if poll(&mut pollfd, Some(&timeout)).unwrap() == 0 {
-                    panic!("Did not get events for testwl!");
-                }
-                f.testwl.dispatch();
-                while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
-                    f.testwl.dispatch();
-                }
-            });
-            selection.receive(mime.mime_type.clone(), &f.satellite)
-        });
-        f.run();
-        assert_eq!(data, mime.data);
-    }
+    receive_foreign_selection::<T>(&mut f, &mimes);
 }
 
-fn selection_x11_then_wayland<T: SelectionTest>() {
-    let (mut f, comp) = TestFixture::new_with_compositor();
-    TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
-    let win = Window::new(1);
-    let (_surface, _id) = f.create_toplevel(&comp, win);
-
-    let x11data = std::rc::Rc::new(vec![
-        testwl::PasteData {
-            mime_type: "text".to_string(),
-            data: b"abc".to_vec(),
-        },
-        testwl::PasteData {
-            mime_type: "data".to_string(),
-            data: vec![1, 2, 3, 4, 6, 10],
-        },
-    ]);
-
-    f.satellite
-        .set_selection_source::<T::SelectionType>(&x11data);
+fn x11_then_wayland<T: SelectionTest>() {
+    let mut f = core_selection_fixture();
+    let x11data = Rc::new(selection_data(b"from X11"));
+    f.satellite.set_selection_source::<T>(&x11data);
     f.run();
 
-    let waylanddata = vec![
-        testwl::PasteData {
-            mime_type: "asdf".to_string(),
-            data: b"fdaa".to_vec(),
-        },
-        testwl::PasteData {
-            mime_type: "boing".to_string(),
-            data: vec![10, 20, 40, 50],
-        },
-    ];
-    T::create_offer(&mut f.testwl, waylanddata.clone());
+    let waylanddata = selection_data(b"replacement");
+    f.testwl.create_offer(T::SELECTION, waylanddata.clone());
     f.run();
     f.run();
 
-    let selection = f
-        .satellite
-        .new_selection::<T::SelectionType>()
-        .expect("No new selection");
-    for mime in &waylanddata {
-        let data = std::thread::scope(|s| {
-            // receive requires a queue flush - dispatch testwl from another thread
-            s.spawn(|| {
-                let pollfd = unsafe { BorrowedFd::borrow_raw(f.testwl.poll_fd().as_raw_fd()) };
-                let mut pollfd = [PollFd::from_borrowed_fd(pollfd, PollFlags::IN)];
-                let timeout = timespec_from_millis(100);
-                if poll(&mut pollfd, Some(&timeout)).unwrap() == 0 {
-                    panic!("Did not get events for testwl!");
-                }
-                f.testwl.dispatch();
-                while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
-                    f.testwl.dispatch();
-                }
-            });
-            selection.receive(mime.mime_type.clone(), &f.satellite)
-        });
-        f.run();
-        assert_eq!(data, mime.data);
-    }
+    receive_foreign_selection::<T>(&mut f, &waylanddata);
 }
 
 #[test]
@@ -2983,15 +3037,20 @@ fn quick_empty_data_offer() {
     TestObject::<WlKeyboard>::from_request(&comp.seat.obj, wl_seat::Request::GetKeyboard {});
     let win = Window::new(1);
     let (_surface, _id) = f.create_toplevel(&comp, win);
-    f.testwl.create_data_offer(vec![testwl::PasteData {
-        mime_type: "text".to_string(),
-        data: b"abc".to_vec(),
-    }]);
+    f.testwl.create_offer(
+        SelectionKind::Clipboard,
+        vec![testwl::PasteData {
+            mime_type: "text".to_string(),
+            data: b"abc".to_vec(),
+        }],
+    );
     f.testwl.empty_data_offer();
     f.run();
 
-    let selection = f.satellite.new_selection::<Clipboard>();
-    assert!(selection.is_none());
+    assert!(matches!(
+        f.satellite.take_selection_update::<Clipboard>(),
+        Some(SelectionUpdate::Clear)
+    ));
 }
 
 #[test]
