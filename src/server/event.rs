@@ -836,11 +836,18 @@ impl Event for client::wl_pointer::Event {
     }
 }
 
+/// The surface that Xwayland thinks a keyboard is focused on.
+pub(super) struct KeyboardFocus {
+    pub surface: WlSurface,
+    pub serial: u32,
+}
+
 impl Event for client::wl_keyboard::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
         let state = state.deref_mut();
         let data = state.world.entity(target).unwrap();
         let keyboard = data.get::<&WlKeyboard>().unwrap();
+        let mut cmd = CommandBuffer::new();
         match self {
             client::wl_keyboard::Event::Enter {
                 serial,
@@ -872,7 +879,13 @@ impl Event for client::wl_keyboard::Event {
                     is_popup: false,
                     has_take_focus,
                 });
+                // Still set if the window of the last surface was destroyed before its leave event
+                if let Some(focus) = data.get::<&KeyboardFocus>() {
+                    keyboard.leave(focus.serial, &focus.surface);
+                }
                 keyboard.enter(serial, surface, keys);
+                let surface = surface.clone();
+                cmd.insert_one(target, KeyboardFocus { surface, serial });
             }
             client::wl_keyboard::Event::Leave { serial, surface } => {
                 if !surface.is_alive() {
@@ -891,6 +904,7 @@ impl Event for client::wl_keyboard::Event {
                     state.unfocus = true;
                 }
                 keyboard.leave(serial, surface);
+                cmd.remove_one::<KeyboardFocus>(target);
             }
             client::wl_keyboard::Event::Key {
                 serial,
@@ -905,7 +919,10 @@ impl Event for client::wl_keyboard::Event {
                         .clone(),
                     serial,
                 ));
-                keyboard.key(serial, time, key, convert_wenum(key_state));
+                // The compositor can still send keys for a surface that is already destroyed.
+                if data.has::<KeyboardFocus>() {
+                    keyboard.key(serial, time, key, convert_wenum(key_state));
+                }
             }
             _ => simple_event_shunt! {
                 keyboard, self => [
@@ -928,6 +945,9 @@ impl Event for client::wl_keyboard::Event {
                 ]
             },
         }
+
+        drop(keyboard);
+        cmd.run_on(&mut state.world);
     }
 }
 
