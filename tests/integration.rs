@@ -23,6 +23,7 @@ use xwls::timespec_from_millis;
 
 #[derive(Default)]
 struct TestDataInner {
+    compositor_scaling: bool,
     server_created: AtomicBool,
     server_connected: AtomicBool,
     display: Mutex<Option<String>>,
@@ -35,8 +36,9 @@ struct TestDataInner {
 struct TestData(Arc<TestDataInner>);
 
 impl TestData {
-    fn new(server: UnixStream, quit_rx: UnixStream) -> Self {
+    fn new(server: UnixStream, quit_rx: UnixStream, compositor_scaling: bool) -> Self {
         Self(Arc::new(TestDataInner {
+            compositor_scaling,
             server: Mutex::new(server.into()),
             quit_rx: Mutex::new(Some(quit_rx)),
             ..Default::default()
@@ -52,6 +54,10 @@ impl std::ops::Deref for TestData {
 }
 
 impl xwls::RunData for TestData {
+    fn compositor_scaling(&self) -> bool {
+        self.compositor_scaling
+    }
+
     fn created_server(&self) {
         self.server_created.store(true, Ordering::Relaxed);
     }
@@ -123,6 +129,13 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new_preset(pre_connect: impl FnOnce(&mut testwl::Server)) -> Self {
+        Self::new_with_scaling(false, pre_connect)
+    }
+
+    fn new_with_scaling(
+        compositor_scaling: bool,
+        pre_connect: impl FnOnce(&mut testwl::Server),
+    ) -> Self {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
             pretty_env_logger::formatted_timed_builder()
@@ -138,7 +151,7 @@ impl Fixture {
         let mut testwl = testwl::Server::new(false);
         pre_connect(&mut testwl);
         testwl.connect(a);
-        let our_data = TestData::new(b, quit_rx);
+        let our_data = TestData::new(b, quit_rx, compositor_scaling);
         let data = our_data.clone();
         let thread = std::thread::spawn(move || xwls::main(data));
 
@@ -208,6 +221,23 @@ impl Fixture {
         while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
             self.testwl.dispatch();
             self.pollfd.clear_revents();
+        }
+    }
+
+    #[track_caller]
+    fn expect_primary_output(&mut self, conn: &Connection, expected: xcb::randr::Output) {
+        let start = Instant::now();
+        loop {
+            self.testwl.dispatch();
+            let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
+            if reply.output() == expected {
+                return;
+            }
+            if start.elapsed() >= Duration::from_secs(2) {
+                assert_eq!(reply.output(), expected);
+            }
+            let timeout = timespec_from_millis(5);
+            poll(&mut [self.pollfd.clone()], Some(&timeout)).unwrap();
         }
     }
 
@@ -1523,6 +1553,31 @@ fn incr_copy_from_wayland() {
     }
 }
 
+#[test]
+fn unplugging_an_entered_output_moves_the_x11_window() {
+    let mut f = Fixture::new_with_scaling(true, |_| {});
+    let mut connection = Connection::new(&f.display);
+    let left = f.create_output(0, 0);
+    let right = f.create_output(1000, 0);
+    f.wait_and_dispatch();
+    let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    f.testwl.move_surface_to_output(surface, &left);
+    f.testwl.move_surface_to_output(surface, &right);
+    f.wait_and_dispatch();
+
+    let geometry = || {
+        connection.get_reply(&x::GetGeometry {
+            drawable: x::Drawable::Window(window),
+        })
+    };
+    assert_eq!(geometry().x(), 1000);
+    // The global can vanish before the compositor sends wl_surface.leave.
+    f.testwl.remove_output(right);
+    f.wait_and_dispatch();
+    assert_eq!(geometry().x(), 0);
+}
+
 // TODO: this test doesn't actually match real behavior for some reason...
 #[test]
 fn different_output_position() {
@@ -1657,7 +1712,52 @@ fn close_window() {
     assert!(connection.poll_for_event().is_err());
 }
 
-// TODO: figure out if the sleeps in this test can be dealt with...
+#[test]
+fn primary_output_after_hotplug_name_change() {
+    check_hotplug_primary(false);
+}
+
+#[test]
+fn primary_output_when_enter_arrives_with_final_name() {
+    check_hotplug_primary(true);
+}
+
+fn check_hotplug_primary(enter_with_name: bool) {
+    let mut f = Fixture::new_preset(|testwl| testwl.new_output());
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut conn, window);
+    f.testwl.defer_next_output_name();
+    let output = f.create_output(1000, 0);
+    if !enter_with_name {
+        f.testwl.move_surface_to_output(surface, &output);
+    }
+    f.wait_and_dispatch();
+
+    // RandR can first report a temporary XWAYLAND name for the new output.
+    output.name("DP-2".into());
+    output.done();
+    if enter_with_name {
+        f.testwl.move_surface_to_output(surface, &output);
+    }
+    f.wait_and_dispatch();
+    let resources = conn.get_reply(&xcb::randr::GetScreenResources { window: conn.root });
+    let renamed = resources
+        .outputs()
+        .iter()
+        .copied()
+        .find(|&output| {
+            let info = conn.get_reply(&xcb::randr::GetOutputInfo {
+                output,
+                config_timestamp: resources.config_timestamp(),
+            });
+            info.name() == b"DP-2"
+        })
+        .expect("Xwayland did not receive the new output name");
+
+    f.expect_primary_output(&conn, renamed);
+}
+
 #[test]
 fn primary_output() {
     let mut f = Fixture::new_preset(|testwl| {
@@ -1689,25 +1789,19 @@ fn primary_output() {
     let surface1 = f.map_as_toplevel(&mut conn, window1);
     f.testwl.move_surface_to_output(surface1, &wl_output1);
     let window2 = conn.new_window(conn.root, 0, 0, 20, 20, false);
-    std::thread::sleep(std::time::Duration::from_millis(10));
     let surface2 = f.map_as_toplevel(&mut conn, window2);
     f.testwl.move_surface_to_output(surface2, &wl_output2);
     assert_ne!(surface1, surface2);
     f.wait_and_dispatch();
 
     f.testwl.focus_toplevel(surface1);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output1);
+    f.expect_primary_output(&conn, output1);
 
     f.testwl.focus_toplevel(surface2);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output2);
+    f.expect_primary_output(&conn, output2);
 
     let wl_output3 = f.create_output(24, 46);
     f.testwl.move_surface_to_output(surface2, &wl_output3);
-    std::thread::sleep(std::time::Duration::from_millis(10));
 
     let reply = conn.get_reply(&xcb::randr::GetScreenResources { window: conn.root });
     assert_eq!(reply.outputs().len(), 3);
@@ -1717,8 +1811,7 @@ fn primary_output() {
         .copied()
         .find(|o| ![output1, output2].contains(o))
         .unwrap();
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output3);
+    f.expect_primary_output(&conn, output3);
 }
 
 #[test]
@@ -2271,6 +2364,94 @@ fn forced_1x_scale_consistent_x11_size() {
     assert_eq!(reply.dst_y(), 60);
     assert_eq!(geo.width(), 30);
     assert_eq!(geo.height(), 30);
+}
+
+#[test]
+fn crossing_outputs_keeps_the_highest_dpi() {
+    let mut f = Fixture::new_with_scaling(true, |server| {
+        server.enable_xdg_output_manager();
+        server.enable_fractional_scale();
+    });
+    let mut connection = Connection::new(&f.display);
+    let mut output = |x, scale| {
+        let output = f.create_output(x, 0);
+        let xdg = f.testwl.get_xdg_output(&output).unwrap();
+        output.mode(wl_output::Mode::Current, 1600 * scale, 900 * scale, 60_000);
+        output.scale(scale);
+        xdg.logical_position(x, 0);
+        xdg.logical_size(1600, 900);
+        output.done();
+        f.wait_and_dispatch();
+        output
+    };
+    let low = output(0, 1);
+    let high = output(1600, 2);
+    let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
+    let id = f.map_as_toplevel_with_scale(&mut connection, window, 2.0);
+    let fractional = f
+        .testwl
+        .get_surface_data(id)
+        .unwrap()
+        .fractional
+        .clone()
+        .unwrap();
+    fractional.preferred_scale(120);
+    f.testwl.move_surface_to_output(id, &low);
+    f.wait_and_dispatch();
+    let dpi = || connection.get_xsettings().data["Xft/DPI"].value;
+    assert_eq!(dpi(), 192 * 1024);
+
+    // A window can overlap the next output before its preferred scale changes.
+    f.testwl.move_surface_to_output(id, &high);
+    f.wait_and_dispatch();
+    assert_eq!(dpi(), 192 * 1024);
+    fractional.preferred_scale(240);
+    f.wait_and_dispatch();
+    fractional.preferred_scale(120);
+    f.testwl.get_surface_data(id).unwrap().surface.leave(&high);
+    f.wait_and_dispatch();
+    assert_eq!(dpi(), 192 * 1024);
+    f.testwl.remove_output(high);
+    f.wait_and_dispatch();
+    assert_eq!(dpi(), 96 * 1024);
+}
+
+#[test]
+fn mixed_dpi_updates_existing_xdg_output_and_xsettings() {
+    let mut f = Fixture::new_with_scaling(true, |server| server.enable_xdg_output_manager());
+    let connection = Connection::new(&f.display);
+
+    // Hotplug a higher-DPI output to the right of an existing 1x output.
+    // The original output receives no further events from the host.
+    for (x, width, height) in [(0, 1600, 900), (1600, 2400, 1350)] {
+        let output = f.create_output(x, 0);
+        let xdg = f.testwl.get_xdg_output(&output).unwrap();
+        output.mode(wl_output::Mode::Current, width, height, 60_000);
+        xdg.logical_position(x, 0);
+        xdg.logical_size(1600, 900);
+        output.done();
+        f.wait_and_dispatch();
+    }
+
+    let settings = connection.get_xsettings();
+    assert_eq!(settings.data["Xft/DPI"].value, 144 * 1024);
+    let resources = connection.get_reply(&xcb::randr::GetScreenResources {
+        window: connection.root,
+    });
+    let mut rectangles = Vec::new();
+    for &output in resources.outputs() {
+        let info = connection.get_reply(&xcb::randr::GetOutputInfo {
+            output,
+            config_timestamp: resources.config_timestamp(),
+        });
+        let crtc = connection.get_reply(&xcb::randr::GetCrtcInfo {
+            crtc: info.crtc(),
+            config_timestamp: resources.config_timestamp(),
+        });
+        rectangles.push((crtc.x(), crtc.y(), crtc.width(), crtc.height()));
+    }
+    rectangles.sort_unstable();
+    assert_eq!(rectangles, [(0, 0, 2400, 1350), (2400, 0, 2400, 1350)]);
 }
 
 #[test]
