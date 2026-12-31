@@ -301,7 +301,12 @@ impl SurfaceEvents {
 
             let window = *window;
             let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
-            let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
+            let titlebar_height = match role {
+                SurfaceRole::Popup(Some(popup)) => popup.parent_titlebar_height,
+                _ => 0,
+            };
+            let y = ((pending.y - titlebar_height).max(0) as f64 * scale_factor.0) as i32
+                + window_data.output_offset.y;
             let width = match pending.width {
                 0 => window_data.attrs.dims.width,
                 w => 1.max((w as f64 * scale_factor.0) as u16),
