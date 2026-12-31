@@ -161,8 +161,7 @@ impl MyWorld {
                     events.push(event);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return true,
-
-                Err(_) => unreachable!(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
             }
 
             events.extend(rx.try_iter());
