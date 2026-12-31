@@ -658,6 +658,11 @@ impl Server {
     }
 
     #[track_caller]
+    pub fn keyboard(&self) -> &WlKeyboard {
+        self.state.keyboard.as_ref().map(|k| &k.keyboard).unwrap()
+    }
+
+    #[track_caller]
     pub fn pointer(&self) -> &WlPointer {
         self.state.pointer.as_ref().map(|p| &p.pointer).unwrap()
     }

@@ -84,7 +84,7 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
     fn request(
         state: &mut Self,
         _: &wayland_server::Client,
-        _: &WlSurface,
+        surface: &WlSurface,
         request: <WlSurface as Resource>::Request,
         entity: &Entity,
         _: &DisplayHandle,
@@ -142,6 +142,19 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 }
             }
             Request::<WlSurface>::Destroy => {
+                // The leave event from the compositor will come too late to be forwarded, and
+                // without it Xwayland keeps the pressed keys pressed.
+                for (keyboard_entity, (keyboard, focus)) in state
+                    .world
+                    .query::<(&WlKeyboard, &event::KeyboardFocus)>()
+                    .iter()
+                {
+                    if focus.surface == *surface {
+                        keyboard.leave(focus.serial, surface);
+                        cmd.remove_one::<event::KeyboardFocus>(keyboard_entity);
+                    }
+                }
+
                 if !data.has::<x::Window>() {
                     cmd.despawn(*entity);
                 }
@@ -402,6 +415,7 @@ impl<S: X11Selection> Dispatch<WlKeyboard, Entity> for InnerServerState<S> {
                     .world
                     .remove::<(client::wl_keyboard::WlKeyboard, WlKeyboard)>(*entity)
                     .unwrap();
+                let _ = state.world.remove_one::<event::KeyboardFocus>(*entity);
                 client.release();
             }
             _ => unreachable!(),

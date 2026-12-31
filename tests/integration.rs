@@ -15,7 +15,7 @@ use wayland_protocols::xdg::{
     decoration::zv1::server::zxdg_toplevel_decoration_v1, shell::server::xdg_toplevel,
 };
 use wayland_server::Resource;
-use wayland_server::protocol::{wl_output, wl_pointer};
+use wayland_server::protocol::{wl_keyboard, wl_output, wl_pointer};
 use xcb::{Xid, x};
 use xwayland_satellite as xwls;
 use xwayland_satellite::xstate::{MoveResizeDirection, WmSizeHintsFlags, WmState};
@@ -2643,4 +2643,39 @@ fn focus_data_unmapped_window() {
     conn.map_window(win2);
     f.wait_and_dispatch();
     assert!(conn.is_alive());
+}
+
+#[test]
+fn keys_released_when_focused_window_is_destroyed() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    f.testwl.focus_toplevel(surface);
+    f.wait_and_dispatch();
+
+    let is_ctrl_pressed = |connection: &Connection| {
+        let pointer = connection.get_reply(&x::QueryPointer {
+            window: connection.root,
+        });
+        pointer.mask().contains(x::KeyButMask::CONTROL)
+    };
+
+    const LEFT_CTRL: u32 = 29;
+    f.testwl
+        .keyboard()
+        .key(1, 0, LEFT_CTRL, wl_keyboard::KeyState::Pressed);
+    f.wait_and_dispatch();
+    assert!(is_ctrl_pressed(&connection));
+
+    connection.destroy_window(window);
+    f.wait_and_dispatch();
+    assert!(!is_ctrl_pressed(&connection));
+
+    // A key that was on its way when the surface was destroyed
+    f.testwl
+        .keyboard()
+        .key(2, 0, LEFT_CTRL, wl_keyboard::KeyState::Pressed);
+    f.wait_and_dispatch();
+    assert!(!is_ctrl_pressed(&connection));
 }
