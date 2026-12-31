@@ -21,6 +21,9 @@ use xwayland_satellite as xwls;
 use xwayland_satellite::xstate::{MoveResizeDirection, WmSizeHintsFlags, WmState};
 use xwls::timespec_from_millis;
 
+/// Where the tests' X clients and satellite look for cursor themes.
+const CURSOR_PATH: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/cursor-themes");
+
 #[derive(Default)]
 struct TestDataInner {
     server_created: AtomicBool,
@@ -130,6 +133,8 @@ impl Fixture {
                 .filter_level(log::LevelFilter::Debug)
                 .parse_default_env()
                 .init();
+            // SAFETY: the first fixture sets it, before anything reads it.
+            unsafe { std::env::set_var("XCURSOR_PATH", CURSOR_PATH) };
         });
 
         let (quit_tx, quit_rx) = UnixStream::pair().unwrap();
@@ -2560,6 +2565,298 @@ fn rotated_output() {
 }
 
 const BTN_LEFT: u32 = 0x110;
+
+/// X cursors shown by real clients, on a compositor with cursor shapes.
+mod x_cursors {
+    use super::*;
+    use std::sync::MutexGuard;
+    use testwl::{PointerCursorRequest, ShownCursorImage};
+    use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape;
+    use xcb_util_cursor::{Cursor, CursorContext};
+
+    /// An Xcursor file with an opaque 24x24 frame for each of `seeds`.
+    fn xcursor_file(seeds: &[u32]) -> Vec<u8> {
+        const IMAGE: u32 = 0xfffd_0002;
+        let frames = seeds.len() as u32;
+        let mut words = vec![16, 0x1_0000, frames];
+        for frame in 0..frames {
+            words.extend([IMAGE, 24, 16 + 12 * frames + frame * (36 + 24 * 24 * 4)]);
+        }
+        for seed in seeds {
+            words.extend([36, IMAGE, 24, 1, 24, 24, 3, 5, 100]);
+            words.extend((0..24 * 24).map(|i: u32| 0xff00_0000 | (seed << 12) | i));
+        }
+        let mut out = b"Xcur".to_vec();
+        out.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        out
+    }
+
+    /// Write the theme every test loads its cursors from, with `default_cursor`
+    /// as the file of the default cursor. Nobody else may use it meanwhile.
+    fn write_theme(default_cursor: &[u8]) -> MutexGuard<'static, ()> {
+        static THEME: Mutex<()> = Mutex::new(());
+        let guard = THEME.lock().unwrap_or_else(|err| err.into_inner());
+        let cursors = std::path::Path::new(CURSOR_PATH).join("default/cursors");
+        let _ = std::fs::remove_dir_all(&cursors);
+        std::fs::create_dir_all(&cursors).unwrap();
+        std::fs::write(cursors.join("default"), default_cursor).unwrap();
+        for (seed, name) in ["text", "grab", "all-resize", "ew-resize"]
+            .into_iter()
+            .enumerate()
+        {
+            std::fs::write(cursors.join(name), xcursor_file(&[seed as u32 + 2])).unwrap();
+        }
+        std::fs::write(cursors.join("wait"), xcursor_file(&[10, 11])).unwrap();
+        // Adwaita links `move`, `hand1` and `fleur` like this, Breeze `e-resize`.
+        for (name, target) in [
+            ("left_ptr", "default"),
+            ("move", "default"),
+            ("xterm", "text"),
+            ("hand1", "grab"),
+            ("fleur", "all-resize"),
+            ("e-resize", "ew-resize"),
+        ] {
+            std::os::unix::fs::symlink(target, cursors.join(name)).unwrap();
+        }
+        guard
+    }
+
+    struct Client {
+        f: Fixture,
+        connection: Connection,
+        window: x::Window,
+        surface: testwl::SurfaceId,
+        _theme: MutexGuard<'static, ()>,
+    }
+
+    impl Client {
+        /// A window under the pointer.
+        fn new(theme: MutexGuard<'static, ()>) -> Self {
+            let mut f = Fixture::new_preset(|testwl| testwl.enable_cursor_shape());
+            let mut connection = Connection::new(&f.display);
+            connection.get_reply(&xcb::xfixes::QueryVersion {
+                client_major_version: 2,
+                client_minor_version: 0,
+            });
+            let window = connection.new_window(connection.root, 0, 0, 100, 100, false);
+            let surface = f.map_as_toplevel(&mut connection, window);
+            f.testwl.move_pointer_to(surface, 10., 10.);
+            f.wait_and_dispatch();
+            Self {
+                f,
+                connection,
+                window,
+                surface,
+                _theme: theme,
+            }
+        }
+
+        fn name_cursor(&self, cursor: x::Cursor, name: &str) {
+            self.connection
+                .send_and_check_request(&xcb::xfixes::SetCursorName {
+                    cursor,
+                    name: name.as_bytes(),
+                })
+                .unwrap();
+        }
+
+        /// The theme's cursor `file`, without a name.
+        fn theme_cursor(&self, file: &str) -> x::Cursor {
+            let screen = self.connection.get_setup().roots().next().unwrap();
+            let ctx = CursorContext::new(&self.connection.inner, screen).unwrap();
+            let cursor = ctx.load_cursor(Cursor::Custom(file.into()));
+            assert!(!cursor.is_none(), "{file} did not load");
+            cursor
+        }
+
+        /// A black square no theme has, without a name.
+        fn custom_cursor(&self, size: u16, hotspot: u16) -> x::Cursor {
+            let connection = &self.connection;
+            let pixmap: x::Pixmap = connection.generate_id();
+            connection
+                .send_and_check_request(&x::CreatePixmap {
+                    depth: 1,
+                    pid: pixmap,
+                    drawable: x::Drawable::Window(connection.root),
+                    width: size,
+                    height: size,
+                })
+                .unwrap();
+            let gc: x::Gcontext = connection.generate_id();
+            connection
+                .send_and_check_request(&x::CreateGc {
+                    cid: gc,
+                    drawable: x::Drawable::Pixmap(pixmap),
+                    value_list: &[x::Gc::Foreground(1)],
+                })
+                .unwrap();
+            connection
+                .send_and_check_request(&x::PolyFillRectangle {
+                    drawable: x::Drawable::Pixmap(pixmap),
+                    gc,
+                    rectangles: &[x::Rectangle {
+                        x: 0,
+                        y: 0,
+                        width: size,
+                        height: size,
+                    }],
+                })
+                .unwrap();
+            let cid: x::Cursor = connection.generate_id();
+            connection
+                .send_and_check_request(&x::CreateCursor {
+                    cid,
+                    source: pixmap,
+                    mask: pixmap,
+                    fore_red: 0,
+                    fore_green: 0,
+                    fore_blue: 0,
+                    back_red: 0,
+                    back_green: 0,
+                    back_blue: 0,
+                    x: hotspot,
+                    y: hotspot,
+                })
+                .unwrap();
+            cid
+        }
+
+        /// Use `cursor` on the window and return what the compositor was told.
+        fn show(&mut self, cursor: x::Cursor) -> PointerCursorRequest {
+            self.connection
+                .send_and_check_request(&x::ChangeWindowAttributes {
+                    window: self.window,
+                    value_list: &[x::Cw::Cursor(cursor)],
+                })
+                .unwrap();
+            self.f.wait_and_dispatch();
+            self.f.testwl.pointer_cursor().unwrap()
+        }
+
+        /// The themes are read in the background; cursors without a name are
+        /// recognized from then on.
+        fn wait_for_theme_index(&mut self) {
+            for _ in 0..40 {
+                let text = self.theme_cursor("text");
+                if self.show(text) == PointerCursorRequest::Shape(Shape::Text) {
+                    return;
+                }
+                let other = self.custom_cursor(8, 0);
+                self.show(other);
+            }
+            panic!("the theme's text cursor was never recognized");
+        }
+    }
+
+    #[test]
+    fn named_cursors_become_shapes_that_look_the_same() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        let text = client.theme_cursor("xterm");
+        client.name_cursor(text, "xterm");
+        assert_eq!(client.show(text), PointerCursorRequest::Shape(Shape::Text));
+
+        // Four arrows, but `move` is the plain arrow in this theme.
+        let fleur = client.theme_cursor("fleur");
+        client.name_cursor(fleur, "fleur");
+        assert!(matches!(
+            client.show(fleur),
+            PointerCursorRequest::Surface(_)
+        ));
+    }
+
+    #[test]
+    fn unnamed_theme_cursors_are_recognized() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        client.wait_for_theme_index();
+        for (file, shape) in [
+            ("left_ptr", Shape::Default),
+            ("grab", Shape::Grab),
+            ("ew-resize", Shape::EwResize),
+        ] {
+            let cursor = client.theme_cursor(file);
+            assert_eq!(
+                client.show(cursor),
+                PointerCursorRequest::Shape(shape),
+                "{file}"
+            );
+        }
+        let custom = client.custom_cursor(24, 3);
+        assert!(matches!(
+            client.show(custom),
+            PointerCursorRequest::Surface(_)
+        ));
+    }
+
+    #[test]
+    fn animated_cursors_are_recognized() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        client.wait_for_theme_index();
+        let wait = client.theme_cursor("wait");
+        // XFixes reports the frames without this name.
+        client.name_cursor(wait, "wait");
+        let shape = PointerCursorRequest::Shape(Shape::Wait);
+        assert!((0..40).any(|_| client.show(wait) == shape));
+    }
+
+    #[test]
+    fn unnamed_cursor_after_a_shape_shows_its_own_image() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        for (name, size) in [("left_ptr", 20), ("xterm", 30)] {
+            let cursor = client.custom_cursor(size, 2);
+            client.name_cursor(cursor, name);
+            assert!(matches!(
+                client.show(cursor),
+                PointerCursorRequest::Shape(_)
+            ));
+        }
+        let before = client.f.testwl.shown_cursor_images().len();
+        let brush = client.custom_cursor(40, 7);
+        client.show(brush);
+        let shown = &client.f.testwl.shown_cursor_images()[before..];
+        assert_eq!(
+            shown.last(),
+            Some(&ShownCursorImage {
+                size: (40, 40),
+                hotspot: (7, 7)
+            })
+        );
+        // The one just replaced may still be there for a moment, no older one.
+        assert!(
+            shown.iter().all(|image| image.size.0 >= 30),
+            "an old cursor came back: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn shapes_leave_no_frame_callbacks_behind() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        let arrow = client.custom_cursor(20, 2);
+        client.name_cursor(arrow, "left_ptr");
+        client.show(arrow);
+        for _ in 0..5 {
+            let surface = client.f.testwl.get_surface_data(client.surface).unwrap();
+            let surface = surface.surface.clone();
+            let pointer = client.f.testwl.pointer();
+            pointer.leave(25, &surface);
+            pointer.frame();
+            client.f.wait_and_dispatch();
+            client.f.testwl.move_pointer_to(client.surface, 10., 10.);
+            client.f.wait_and_dispatch();
+        }
+        let held = client.f.testwl.held_frame_callbacks();
+        assert!(held <= 1, "{held} callbacks were never answered");
+    }
+
+    #[test]
+    fn unreadable_default_cursor_is_not_fatal() {
+        for contents in [&b""[..], b"not a cursor"] {
+            let mut client = Client::new(write_theme(contents));
+            let text = client.theme_cursor("xterm");
+            client.name_cursor(text, "xterm");
+            assert_eq!(client.show(text), PointerCursorRequest::Shape(Shape::Text));
+        }
+    }
+}
 
 #[test]
 fn client_init_move() {

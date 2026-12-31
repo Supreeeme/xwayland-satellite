@@ -76,6 +76,7 @@ Additionally, satellite can *optionally* take advantage of the following protoco
 - Primary selection
 - Tablet input
 - Fractional scale
+- Cursor shape
 
 ## Troubleshooting
 
@@ -91,6 +92,9 @@ the smallest monitor's DPI, meaning apps may have small text on other monitors.
 
 Other miscellaneous apps (such as Wine apps) may have small text on HiDPI displays. It is application dependent on getting apps to scale properly with satellite,
 so you will have to figure out what app specific config needs to be set. See [the Arch Wiki on HiDPI](https://wiki.archlinux.org/title/HiDPI) for a good place start.
+
+Cursor images are scaled down when they look like they were drawn for the scaled size. Satellite compares them with the nominal cursor size,
+which it reads from `XCURSOR_SIZE` in its own environment (24 if unset).
 
 Satellite acts as an Xsettings manager for setting scaling related settings, but will get out of the way of other Xsettings managers.
 To manually set these settings, try [xsettingsd](https://codeberg.org/derat/xsettingsd) or another Xsettings manager.
