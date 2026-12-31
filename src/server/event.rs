@@ -362,7 +362,7 @@ impl SurfaceEvents {
         }
         if let Some(cb) = callback {
             surface.frame(&state.qh, cb.clone());
-            cmd.remove_one::<client::wl_callback::WlCallback>(target);
+            cmd.remove_one::<WlCallback>(target);
         }
         surface.commit();
         cmd.run_on(&mut state.world);

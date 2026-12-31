@@ -14,6 +14,7 @@ use wayland_client::{
     backend::{Backend, ObjectData, ObjectId, WaylandError, protocol::Message},
     protocol::{
         wl_buffer::WlBuffer,
+        wl_callback::WlCallback,
         wl_compositor::WlCompositor,
         wl_display::WlDisplay,
         wl_keyboard::WlKeyboard,
@@ -1093,6 +1094,25 @@ fn toplevel_flow() {
     f.run();
 
     assert!(f.testwl.get_surface_data(testwl_id).is_none());
+}
+
+#[test]
+fn held_frame_callback_is_sent_once() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(window, false, WindowData::default());
+    f.map_window(&comp, window, &surface.obj, &buffer);
+    TestObject::<WlCallback>::from_request(&surface.obj, Req::<WlSurface>::Frame {});
+    f.run();
+
+    let id = f.check_new_surface();
+    for _ in 0..2 {
+        f.testwl.configure_toplevel(id, 100, 100, vec![]);
+        f.run();
+        f.run();
+    }
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().frame_requests, 1);
 }
 
 #[test]
