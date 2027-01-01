@@ -355,7 +355,8 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
         if let Err(e) = connection.send_and_check_request(&x::SetSelectionOwner {
             owner: wm_window,
             selection: self.atom,
-            time: self.last_selection_timestamp,
+            // Replaying the previous X11 owner's timestamp makes timestamp-filtering clients (e.g. Qt) ignore the change.
+            time: x::CURRENT_TIME,
         }) {
             warn!(
                 "Could not become owner of {}: {e:?}",
