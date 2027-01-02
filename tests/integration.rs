@@ -352,6 +352,7 @@ xcb::atoms_struct! {
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
+        net_wm_state_fullscreen => b"_NET_WM_STATE_FULLSCREEN",
         transient_for => b"WM_TRANSIENT_FOR",
         clipboard => b"CLIPBOARD",
         primary => b"PRIMARY",
@@ -1915,6 +1916,65 @@ fn fake_selection_targets() {
     assert_eq!(
         std::str::from_utf8(paste_data).unwrap(),
         std::str::from_utf8(data).unwrap()
+    );
+}
+
+#[test]
+fn fullscreen_state_set_before_map() {
+    let mut f = Fixture::new();
+    let connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
+
+    connection.set_property(
+        window,
+        x::ATOM_ATOM,
+        connection.atoms.net_wm_state,
+        &[connection.atoms.net_wm_state_fullscreen],
+    );
+    connection.map_window(window);
+    f.wait_and_dispatch();
+
+    let surface = f
+        .testwl
+        .last_created_surface_id()
+        .expect("No surface created!");
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Fullscreen)
+    );
+}
+
+#[test]
+fn fullscreen_request_right_after_map() {
+    let mut f = Fixture::new();
+    let connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
+
+    connection.map_window(window);
+    connection.send_client_message(&x::ClientMessageEvent::new(
+        window,
+        connection.atoms.net_wm_state,
+        x::ClientMessageData::Data32([
+            1,
+            connection.atoms.net_wm_state_fullscreen.resource_id(),
+            0,
+            0,
+            0,
+        ]),
+    ));
+    f.wait_and_dispatch();
+
+    let surface = f
+        .testwl
+        .last_created_surface_id()
+        .expect("No surface created!");
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Fullscreen)
     );
 }
 

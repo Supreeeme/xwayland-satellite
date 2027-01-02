@@ -7,6 +7,7 @@ mod tests;
 mod xresources;
 
 use crate::XConnection;
+use crate::server::FullscreenRequestHandling;
 use bitflags::bitflags;
 use log::{debug, trace, warn};
 use std::collections::HashMap;
@@ -562,7 +563,15 @@ impl XState {
                 for prop in [prop1, prop2] {
                     match prop {
                         x if x == self.atoms.wm_fullscreen => {
-                            server_state.set_fullscreen(e.window(), action);
+                            if let FullscreenRequestHandling::StoredUntilToplevelExists(
+                                requested_window_mode,
+                            ) = server_state.set_fullscreen(e.window(), action)
+                            {
+                                server_state.connection.set_fullscreen(
+                                    e.window(),
+                                    requested_window_mode == RequestedWindowMode::Fullscreen,
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -658,6 +667,10 @@ impl XState {
         let wm_hints = self.get_wm_hints(window)?;
         if let Some(hints) = wm_hints {
             server_state.set_win_hints(window, hints);
+        }
+
+        if let Some(requested_window_mode) = self.get_requested_window_mode(window)? {
+            server_state.set_requested_window_mode(window, requested_window_mode);
         }
 
         let transient_for = self.get_transient_for(window)?;
@@ -807,6 +820,19 @@ impl XState {
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
+    fn get_requested_window_mode(&self, window: x::Window) -> XResult<Option<RequestedWindowMode>> {
+        let cookie = self.get_property_cookie(window, self.atoms.net_wm_state, x::ATOM_ATOM, 10);
+        let fullscreen_atom = self.atoms.wm_fullscreen;
+        let resolver = |reply: x::GetPropertyReply| {
+            if reply.value::<x::Atom>().contains(&fullscreen_atom) {
+                Some(RequestedWindowMode::Fullscreen)
+            } else {
+                Some(RequestedWindowMode::Windowed)
+            }
+        };
+        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+    }
+
     fn get_override_redirect(&self, window: x::Window) -> XResult<bool> {
         self.connection
             .wait_for_reply(
@@ -883,6 +909,13 @@ impl XState {
                     && let Some(decorations) = motif_hints.decorations
                 {
                     server_state.set_win_decorations(window, decorations);
+                }
+            }
+            x if x == self.atoms.net_wm_state => {
+                if let Some(requested_window_mode) =
+                    unwrap_or_skip_bad_window_ret!(self.get_requested_window_mode(window))
+                {
+                    server_state.set_requested_window_mode(window, requested_window_mode);
                 }
             }
             x if x == self.atoms.net_wm_user_time => {
@@ -1252,6 +1285,13 @@ impl WindowRoleHeuristics {
             self.wm_normal_hints,
         )
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedWindowMode {
+    #[default]
+    Windowed,
+    Fullscreen,
 }
 
 #[derive(Debug, Clone, Copy, num_enum::TryFromPrimitive)]

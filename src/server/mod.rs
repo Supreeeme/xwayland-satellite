@@ -8,8 +8,8 @@ mod tests;
 
 use self::event::*;
 use crate::xstate::{
-    Decorations, MoveResizeDirection, WinSize, WindowDims, WindowRole, WmHints, WmName,
-    WmNormalHints,
+    Decorations, MoveResizeDirection, RequestedWindowMode, WinSize, WindowDims, WindowRole,
+    WmHints, WmName, WmNormalHints,
 };
 use crate::{X11Selection, XConnection, timespec_from_millis};
 use clientside::MyWorld;
@@ -113,6 +113,14 @@ struct WindowAttributes {
     group: Option<x::Window>,
     decorations: Option<Decorations>,
     transient_for: Option<x::Window>,
+    requested_window_mode: RequestedWindowMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenRequestHandling {
+    ForwardedToToplevel,
+    StoredUntilToplevelExists(RequestedWindowMode),
+    DroppedForUnknownWindow,
 }
 
 impl WindowAttributes {
@@ -1199,7 +1207,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         self.last_focused_toplevel.unwrap_or(x::WINDOW_NONE)
     }
 
-    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
+    pub fn set_fullscreen(
+        &mut self,
+        window: x::Window,
+        state: super::xstate::SetState,
+    ) -> FullscreenRequestHandling {
         let Some(data) = self
             .windows
             .get(&window)
@@ -1207,30 +1219,60 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             .and_then(|id| self.world.entity(id).ok())
         else {
             warn!("Tried to set unknown window {window:?} fullscreen");
-            return;
-        };
-
-        let Some(role) = data.get::<&SurfaceRole>() else {
-            warn!("Tried to set window without role fullscreen: {window:?}");
-            return;
-        };
-
-        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
-            warn!("Tried to set an unmapped toplevel or non toplevel fullscreen: {window:?}");
-            return;
+            return FullscreenRequestHandling::DroppedForUnknownWindow;
         };
 
         use crate::xstate::SetState;
-        match state {
-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
-            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
-            SetState::Toggle => {
-                if toplevel.fullscreen {
-                    toplevel.toplevel.unset_fullscreen()
-                } else {
-                    toplevel.toplevel.set_fullscreen(None)
+        if let Some(role) = data.get::<&SurfaceRole>()
+            && let SurfaceRole::Toplevel(Some(toplevel)) = &*role
+        {
+            match state {
+                SetState::Add => toplevel.toplevel.set_fullscreen(None),
+                SetState::Remove => toplevel.toplevel.unset_fullscreen(),
+                SetState::Toggle => {
+                    if toplevel.fullscreen {
+                        toplevel.toplevel.unset_fullscreen()
+                    } else {
+                        toplevel.toplevel.set_fullscreen(None)
+                    }
                 }
             }
+            return FullscreenRequestHandling::ForwardedToToplevel;
+        }
+
+        let mut window_data = data.get::<&mut WindowData>().unwrap();
+        let requested_window_mode = match (state, window_data.attrs.requested_window_mode) {
+            (SetState::Add, _) | (SetState::Toggle, RequestedWindowMode::Windowed) => {
+                RequestedWindowMode::Fullscreen
+            }
+            (SetState::Remove, _) | (SetState::Toggle, RequestedWindowMode::Fullscreen) => {
+                RequestedWindowMode::Windowed
+            }
+        };
+        debug!("{window:?} has no toplevel yet, storing {requested_window_mode:?} until it has");
+        window_data.attrs.requested_window_mode = requested_window_mode;
+        FullscreenRequestHandling::StoredUntilToplevelExists(requested_window_mode)
+    }
+
+    pub fn set_requested_window_mode(
+        &mut self,
+        window: x::Window,
+        requested_window_mode: RequestedWindowMode,
+    ) {
+        let Some(data) = self
+            .windows
+            .get(&window)
+            .copied()
+            .and_then(|id| self.world.entity(id).ok())
+        else {
+            debug!("not setting requested window mode for unknown window {window:?}");
+            return;
+        };
+
+        let mut window_data = data.get::<&mut WindowData>().unwrap();
+        if window_data.attrs.requested_window_mode != requested_window_mode {
+            debug!("setting {window:?} requested window mode to {requested_window_mode:?}");
+            window_data.attrs.requested_window_mode = requested_window_mode;
         }
     }
 
@@ -1429,6 +1471,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 }
             }
             splash = window_data.attrs.role == WindowRole::Splash;
+            if window_data.attrs.requested_window_mode == RequestedWindowMode::Fullscreen {
+                fullscreen = true;
+                popup_for = None;
+            }
 
             let (width, height) = (window_data.attrs.dims.width, window_data.attrs.dims.height);
             for (_, dimensions) in self.world.query::<&OutputDimensions>().iter() {
