@@ -345,19 +345,50 @@ impl SurfaceEvents {
             update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
         }
 
-        let (surface, attach, callback) = state
+        let (surface, attach, callback, syncobj) = state
             .world
             .query_one_mut::<(
                 &client::wl_surface::WlSurface,
                 Option<&SurfaceAttach>,
                 Option<&WlCallback>,
+                Option<&mut SyncobjSurface>,
             )>(target)
             .unwrap();
 
         let mut cmd = CommandBuffer::new();
 
         if let Some(SurfaceAttach { buffer, x, y }) = attach {
-            surface.attach(buffer.as_ref(), *x, *y);
+            if buffer.as_ref().is_none_or(Proxy::is_alive) {
+                surface.attach(buffer.as_ref(), *x, *y);
+                if buffer.is_some() {
+                    surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                    if let Some(syncobj) = syncobj {
+                        let acquire = syncobj.pending_acquire.take();
+                        let release = syncobj.pending_release.take();
+                        if (acquire.is_some() || release.is_some())
+                            && let Some(sync_surf) = syncobj.ensure_surface(
+                                state.syncobj_manager.as_ref(),
+                                surface,
+                                &state.qh,
+                            )
+                        {
+                            if let Some(p) = acquire
+                                && p.timeline.is_alive()
+                            {
+                                sync_surf.set_acquire_point(&p.timeline, p.point_hi, p.point_lo);
+                            }
+                            if let Some(p) = release
+                                && p.timeline.is_alive()
+                            {
+                                sync_surf.set_release_point(&p.timeline, p.point_hi, p.point_lo);
+                            }
+                        }
+                    }
+                } else if let Some(syncobj) = syncobj {
+                    syncobj.pending_acquire = None;
+                    syncobj.pending_release = None;
+                }
+            }
             cmd.remove_one::<SurfaceAttach>(target);
         }
         if let Some(cb) = callback {
@@ -594,10 +625,11 @@ impl Event for client::wl_pointer::Event {
                 else {
                     unreachable!();
                 };
-                if surface
-                    .data()
-                    .copied()
-                    .is_some_and(|key| state.world.contains(key))
+                if surface.is_alive()
+                    && surface
+                        .data()
+                        .copied()
+                        .is_some_and(|key| state.world.contains(key))
                 {
                     trace!("resending enter ({serial}) before {event_str}");
                     let enter_event = client::wl_pointer::Event::Enter {
@@ -610,6 +642,8 @@ impl Event for client::wl_pointer::Event {
                     drop(pe);
                     Event::handle(enter_event, target, state);
                 } else {
+                    drop(pe);
+                    let _ = state.world.remove_one::<PendingEnter>(target);
                     warn!("could not move pointer to surface: stale surface");
                     return false;
                 }
@@ -626,6 +660,9 @@ impl Event for client::wl_pointer::Event {
                 let connection = &mut state.connection;
                 let state = &mut state.inner;
                 let mut cmd = CommandBuffer::new();
+                if !surface.is_alive() {
+                    return;
+                }
                 let pending_enter = state.world.remove_one::<PendingEnter>(target).ok();
                 let surface_entity = surface.data().copied();
                 let mut query = surface_entity.and_then(|e| {
@@ -847,6 +884,9 @@ impl Event for client::wl_keyboard::Event {
                 surface,
                 keys,
             } => {
+                if !surface.is_alive() {
+                    return;
+                }
                 let mut query = surface.data().copied().and_then(|key| {
                     state
                         .world
