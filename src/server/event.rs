@@ -137,12 +137,8 @@ impl Event for SurfaceEvents {
                     return;
                 };
 
-                let needs_server_side_decorations = window_data
-                    .attrs
-                    .decorations
-                    .is_none_or(|d| d.is_serverside());
-
-                if mode == Mode::ServerSide || !needs_server_side_decorations {
+                let decorations = window_data.attrs.effective_decorations();
+                if mode == Mode::ServerSide || decorations.is_clientside() {
                     let mut role = entity.get::<&mut SurfaceRole>().unwrap();
                     if let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role {
                         toplevel.decoration.satellite.take();

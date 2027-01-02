@@ -361,6 +361,7 @@ xcb::atoms_struct! {
         wm_check => b"_NET_SUPPORTING_WM_CHECK",
         win_type => b"_NET_WM_WINDOW_TYPE",
         win_type_normal => b"_NET_WM_WINDOW_TYPE_NORMAL",
+        win_type_splash => b"_NET_WM_WINDOW_TYPE_SPLASH",
         win_type_menu => b"_NET_WM_WINDOW_TYPE_MENU",
         win_type_popup_menu => b"_NET_WM_WINDOW_TYPE_POPUP_MENU",
         win_type_dropdown_menu => b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
@@ -479,6 +480,17 @@ impl Connection {
             .expect("creating window failed");
 
         wid
+    }
+
+    fn new_splash(&self) -> x::Window {
+        let window = self.new_window(self.root, 0, 0, 400, 200, false);
+        self.set_property(
+            window,
+            x::ATOM_ATOM,
+            self.atoms.win_type,
+            &[self.atoms.win_type_splash],
+        );
+        window
     }
 
     /// Checks events can be sent and received; useful for testing if main thread crashed
@@ -2159,6 +2171,50 @@ fn xdg_decorations() {
             .as_ref()
             .and_then(|(_, decoration)| *decoration),
         Some(zxdg_toplevel_decoration_v1::Mode::ServerSide)
+    );
+}
+
+#[test]
+fn splash_decorations() {
+    use zxdg_toplevel_decoration_v1::Mode;
+
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    for (hint, expected) in [(None, Mode::ClientSide), (Some(1u32), Mode::ServerSide)] {
+        let window = connection.new_splash();
+        if let Some(decorations) = hint {
+            let motif = connection.atoms.motif_wm_hints;
+            connection.set_property(window, motif, motif, &[2, 0, decorations, 0, 0]);
+        }
+        let id = f.map_as_toplevel(&mut connection, window);
+        let data = f.testwl.get_surface_data(id).unwrap();
+        assert_eq!(
+            data.toplevel().decoration.as_ref().unwrap().1,
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn splash_without_decoration_manager() {
+    use testwl::SurfaceRole;
+
+    let mut f = Fixture::new_preset(|server| server.disable_decorations_global());
+    let connection = Connection::new(&f.display);
+    connection.map_window(connection.new_splash());
+    f.wait_and_dispatch();
+
+    // The satellite must not add its own title bar subsurface.
+    let roles: Vec<_> = f
+        .testwl
+        .created_surfaces()
+        .iter()
+        .filter_map(|&id| f.testwl.get_surface_data(id)?.role.as_ref())
+        .filter(|role| !matches!(role, SurfaceRole::Cursor))
+        .collect();
+    assert!(
+        matches!(roles.as_slice(), [SurfaceRole::Toplevel(_)]),
+        "{roles:?}"
     );
 }
 
