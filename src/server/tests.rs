@@ -3409,3 +3409,362 @@ fn decorations_max_height_int_max() {
 /// See Pointer::handle_event for an explanation.
 #[test]
 fn popup_pointer_motion_workaround() {}
+
+#[test]
+fn orphan_popup_promoted_to_toplevel_on_parent_unmap() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let win_parent = Window::new(1);
+    let (parent_surface, parent_id) = f.create_toplevel(&comp, win_parent);
+
+    let win_popup = Window::new(2);
+    let (_popup_surface, old_popup_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(win_popup, win_parent, parent_id)
+            .x(20)
+            .y(30)
+            .width(200)
+            .height(150),
+    );
+
+    f.satellite.unmap_window(win_parent);
+    f.satellite.destroy_window(win_parent);
+    parent_surface.obj.destroy();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(parent_id).is_none());
+    assert!(
+        f.testwl.get_surface_data(old_popup_id).is_none(),
+        "old popup surface should be destroyed when parent is unmapped"
+    );
+
+    let new_id = f
+        .testwl
+        .last_created_surface_id()
+        .expect("promoted toplevel surface should be created");
+    assert_ne!(new_id, old_popup_id);
+    assert_ne!(new_id, parent_id);
+
+    let data = f.testwl.get_surface_data(new_id).unwrap();
+    assert!(
+        matches!(data.role, Some(testwl::SurfaceRole::Toplevel(_))),
+        "orphaned popup should be promoted to toplevel, got: {:?}",
+        data.role
+    );
+
+    f.testwl.configure_toplevel(new_id, 200, 150, vec![]);
+    f.run();
+
+    let data = f.testwl.get_surface_data(new_id).unwrap();
+    assert!(
+        data.buffer.is_some(),
+        "promoted toplevel should have its buffer attached after configure"
+    );
+    assert!(
+        data.last_damage.is_some(),
+        "promoted toplevel should mark buffer damage when re-attaching last buffer"
+    );
+    assert!(f.connection().window(win_popup).mapped);
+}
+
+#[test]
+fn orphan_popup_promoted_before_initial_configure() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let win_parent = Window::new(1);
+    let (parent_surface, parent_id) = f.create_toplevel(&comp, win_parent);
+
+    let win_popup = Window::new(2);
+    let (popup_buf, popup_surface) = comp.create_surface();
+    f.new_window(
+        win_popup,
+        true,
+        WindowData {
+            mapped: true,
+            dims: WindowDims {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 200,
+            },
+            fullscreen: false,
+        },
+    );
+    f.map_window(&comp, win_popup, &popup_surface.obj, &popup_buf);
+    let old_popup_id = f.check_new_surface();
+    assert!(matches!(
+        f.testwl.get_surface_data(old_popup_id).unwrap().role,
+        Some(testwl::SurfaceRole::Popup(_))
+    ));
+
+    // Parent unmaps before the popup receives its initial configure.
+    f.satellite.unmap_window(win_parent);
+    f.satellite.destroy_window(win_parent);
+    parent_surface.obj.destroy();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(parent_id).is_none());
+    assert!(f.testwl.get_surface_data(old_popup_id).is_none());
+
+    let new_id = f.testwl.last_created_surface_id().unwrap();
+    assert_ne!(new_id, old_popup_id);
+    assert!(matches!(
+        f.testwl.get_surface_data(new_id).unwrap().role,
+        Some(testwl::SurfaceRole::Toplevel(_))
+    ));
+
+    f.testwl.configure_toplevel(new_id, 300, 200, vec![]);
+    f.run();
+    assert!(f.testwl.get_surface_data(new_id).unwrap().buffer.is_some());
+}
+
+#[test]
+fn orphan_popup_reparented_to_surviving_toplevel() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+
+    let win1 = Window::new(1);
+    let (surface1, id1) = f.create_toplevel(&comp, win1);
+    let win2 = Window::new(2);
+    let (_surface2, id2) = f.create_toplevel(&comp, win2);
+
+    f.testwl.move_pointer_to(id1, 5.0, 5.0);
+    f.run();
+
+    let win_popup = Window::new(3);
+    let (_popup_surface, old_popup_id) =
+        f.create_popup(&comp, PopupBuilder::new(win_popup, win1, id1).x(10).y(10));
+
+    // Move pointer to the surviving toplevel before unmapping win1.
+    f.testwl.move_pointer_to(id2, 5.0, 5.0);
+    f.run();
+
+    f.satellite.unmap_window(win1);
+    f.satellite.destroy_window(win1);
+    surface1.obj.destroy();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(id1).is_none());
+    assert!(f.testwl.get_surface_data(old_popup_id).is_none());
+
+    let new_id = f.testwl.last_created_surface_id().unwrap();
+    assert_ne!(new_id, old_popup_id);
+    let data = f.testwl.get_surface_data(new_id).unwrap();
+    let expected_parent_xdg = f.testwl.get_surface_data(id2).unwrap().xdg().surface.id();
+    assert_eq!(data.popup().parent.id(), expected_parent_xdg);
+
+    f.testwl.configure_popup(new_id);
+    f.run();
+    assert!(f.testwl.get_surface_data(new_id).unwrap().buffer.is_some());
+}
+
+#[test]
+fn orphan_popup_ignores_stale_popup_done_after_promotion() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let win_parent = Window::new(1);
+    let (parent_surface, parent_id) = f.create_toplevel(&comp, win_parent);
+
+    let win_popup = Window::new(2);
+    let (_popup_surface, old_popup_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(win_popup, win_parent, parent_id),
+    );
+
+    // Compositor queues popup_done for the old popup while parent unmap promotes win_popup.
+    f.testwl.popup_done(old_popup_id);
+    f.satellite.unmap_window(win_parent);
+    f.satellite.destroy_window(win_parent);
+    parent_surface.obj.destroy();
+    f.run();
+
+    assert!(
+        f.connection().window(win_popup).mapped,
+        "stale popup_done from old popup must not unmap promoted toplevel"
+    );
+    let new_id = f.testwl.last_created_surface_id().unwrap();
+    assert_ne!(new_id, old_popup_id);
+    assert!(matches!(
+        f.testwl.get_surface_data(new_id).unwrap().role,
+        Some(testwl::SurfaceRole::Toplevel(_))
+    ));
+}
+
+#[test]
+fn orphan_popup_promoted_on_parent_surface_destroy_before_unmap() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let win_parent = Window::new(1);
+    let (parent_surface, parent_id) = f.create_toplevel(&comp, win_parent);
+
+    let win_popup = Window::new(2);
+    let (_popup_surface, old_popup_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(win_popup, win_parent, parent_id),
+    );
+
+    // Wayland surface destroy arrives before X11 unmap_window.
+    parent_surface.obj.destroy();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(parent_id).is_none());
+    assert!(f.testwl.get_surface_data(old_popup_id).is_none());
+
+    let new_id = f.testwl.last_created_surface_id().unwrap();
+    assert_ne!(new_id, old_popup_id);
+    assert!(matches!(
+        f.testwl.get_surface_data(new_id).unwrap().role,
+        Some(testwl::SurfaceRole::Toplevel(_))
+    ));
+
+    f.satellite.unmap_window(win_parent);
+    f.satellite.destroy_window(win_parent);
+    f.run();
+
+    f.testwl.configure_toplevel(new_id, 100, 100, vec![]);
+    f.run();
+    assert!(f.testwl.get_surface_data(new_id).unwrap().buffer.is_some());
+}
+
+#[test]
+fn orphan_popup_with_pending_enter_pointer_motion() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+
+    let win_parent = Window::new(1);
+    let (parent_surface, parent_id) = f.create_toplevel(&comp, win_parent);
+
+    let win_popup = Window::new(2);
+    let (_popup_surface, old_popup_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(win_popup, win_parent, parent_id),
+    );
+
+    // First pointer enter on a popup stashes PendingEnter on the pointer entity.
+    f.testwl.move_pointer_to(old_popup_id, 5.0, 5.0);
+    f.run();
+
+    // Unmap parent -> promotes win_popup and destroys old_popup_id client wl_surface.
+    f.satellite.unmap_window(win_parent);
+    f.satellite.destroy_window(win_parent);
+    parent_surface.obj.destroy();
+    f.run();
+
+    // Subsequent pointer motion must drop the stale PendingEnter instead of looping forever.
+    f.testwl.pointer().motion(0, 10.0, 10.0);
+    f.run();
+
+    let new_id = f.testwl.last_created_surface_id().unwrap();
+    assert_ne!(new_id, old_popup_id);
+    assert!(matches!(
+        f.testwl.get_surface_data(new_id).unwrap().role,
+        Some(testwl::SurfaceRole::Toplevel(_))
+    ));
+}
+
+#[test]
+fn orphan_popup_clears_syncobj_on_promotion_and_destroys_cleanly() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let win_parent = Window::new(1);
+    let (parent_surface, parent_id) = f.create_toplevel(&comp, win_parent);
+
+    let win_popup = Window::new(2);
+    let (popup_surface, old_popup_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(win_popup, win_parent, parent_id),
+    );
+
+    let popup_entity = f.satellite.windows[&win_popup];
+    let syncobj_mgr = f.satellite.syncobj_manager.as_ref().unwrap().clone();
+    let old_client_surface = (*f
+        .satellite
+        .world
+        .get::<&super::client::wl_surface::WlSurface>(popup_entity)
+        .unwrap())
+    .clone();
+    let syncobj_surf = syncobj_mgr.get_surface(&old_client_surface, &f.satellite.qh, ());
+    f.satellite
+        .world
+        .insert_one(
+            popup_entity,
+            super::SyncobjSurface {
+                surface: Some(syncobj_surf),
+                pending_acquire: None,
+                pending_release: None,
+            },
+        )
+        .unwrap();
+
+    // Unmap parent -> promotes win_popup; syncobj.surface must be detached so LastBuffer replay
+    // does not commit without acquire/release points.
+    f.satellite.unmap_window(win_parent);
+    f.satellite.destroy_window(win_parent);
+    parent_surface.obj.destroy();
+    f.run();
+
+    assert!(
+        f.satellite
+            .world
+            .get::<&super::SyncobjSurface>(popup_entity)
+            .unwrap()
+            .surface
+            .is_none(),
+        "syncobj surface must not be eagerly rebound before LastBuffer replay"
+    );
+
+    let new_id = f.testwl.last_created_surface_id().unwrap();
+    assert_ne!(new_id, old_popup_id);
+    f.testwl.configure_toplevel(new_id, 100, 100, vec![]);
+    f.run();
+    assert!(f.testwl.get_surface_data(new_id).unwrap().buffer.is_some());
+
+    // Normal teardown (WlSurface::Destroy before destroy_window) must clean up SyncobjSurface
+    // and despawn the entity without leaking.
+    f.satellite.unmap_window(win_popup);
+    popup_surface.obj.destroy();
+    f.run();
+    assert!(
+        f.satellite
+            .world
+            .get::<&super::SyncobjSurface>(popup_entity)
+            .is_err(),
+        "destroy_surface must remove SyncobjSurface"
+    );
+    f.satellite.destroy_window(win_popup);
+    assert!(
+        !f.satellite.world.contains(popup_entity),
+        "entity should be despawned after destroy_surface + destroy_window"
+    );
+}
+
+#[test]
+fn orphan_multiple_sibling_popups_promoted_on_parent_unmap() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let win_parent = Window::new(1);
+    let (parent_surface, parent_id) = f.create_toplevel(&comp, win_parent);
+
+    let win_p1 = Window::new(2);
+    let (_s1, old_p1) = f.create_popup(&comp, PopupBuilder::new(win_p1, win_parent, parent_id));
+    let win_p2 = Window::new(3);
+    let (_s2, old_p2) = f.create_popup(&comp, PopupBuilder::new(win_p2, win_parent, parent_id));
+
+    f.satellite.unmap_window(win_parent);
+    f.satellite.destroy_window(win_parent);
+    parent_surface.obj.destroy();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(parent_id).is_none());
+    assert!(f.testwl.get_surface_data(old_p1).is_none());
+    assert!(f.testwl.get_surface_data(old_p2).is_none());
+
+    for win in [win_p1, win_p2] {
+        let entity = f.satellite.windows[&win];
+        let role = f.satellite.world.get::<&super::SurfaceRole>(entity).unwrap();
+        assert!(
+            matches!(*role, super::SurfaceRole::Toplevel(Some(_))),
+            "expected {win:?} to be promoted to toplevel, got {role:?}"
+        );
+    }
+}

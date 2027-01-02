@@ -2644,3 +2644,50 @@ fn focus_data_unmapped_window() {
     f.wait_and_dispatch();
     assert!(conn.is_alive());
 }
+
+#[test]
+fn orphan_popup_promoted_to_toplevel() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+
+    let placeholder = conn.new_window(conn.root, 0, 0, 100, 100, false);
+    let placeholder_surface = f.map_as_toplevel(&mut conn, placeholder);
+
+    let dialog = conn.new_window(conn.root, 20, 20, 200, 150, true);
+    let old_popup_surface = f.map_as_popup(&mut conn, dialog);
+
+    conn
+        .send_and_check_request(&x::UnmapWindow {
+            window: placeholder,
+        })
+        .unwrap();
+    conn
+        .send_and_check_request(&x::DestroyWindow {
+            window: placeholder,
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+
+    assert!(f.testwl.get_surface_data(placeholder_surface).is_none());
+    assert!(f.testwl.get_surface_data(old_popup_surface).is_none());
+
+    let promoted = f
+        .testwl
+        .last_created_surface_id()
+        .expect("expected promoted toplevel surface");
+    assert_ne!(promoted, old_popup_surface);
+    let data = f.testwl.get_surface_data(promoted).unwrap();
+    assert!(
+        matches!(data.role, Some(testwl::SurfaceRole::Toplevel(_))),
+        "expected promoted surface to be a toplevel, got: {:?}",
+        data.role
+    );
+
+    f.testwl.configure_toplevel(promoted, 200, 150, vec![]);
+    f.wait_and_dispatch();
+
+    let reply = conn
+        .wait_for_reply(conn.send_request(&x::GetWindowAttributes { window: dialog }))
+        .expect("Couldn't get window attributes");
+    assert_eq!(reply.map_state(), x::MapState::Viewable);
+}

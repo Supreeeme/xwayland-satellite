@@ -35,7 +35,10 @@ use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1
 use wayland_protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use wayland_protocols::{
     wp::{
-        fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        fractional_scale::v1::client::{
+            wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+            wp_fractional_scale_v1::WpFractionalScaleV1,
+        },
         linux_dmabuf::zv1::{client as c_dmabuf, server as s_dmabuf},
         linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
         pointer_constraints::zv1::{
@@ -51,7 +54,8 @@ use wayland_protocols::{
             zwp_tablet_pad_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2,
         },
         tablet::zv2::server::zwp_tablet_manager_v2::ZwpTabletManagerV2,
-        viewporter::client::wp_viewporter::WpViewporter,
+        linux_drm_syncobj::v1::client as c_sync,
+        viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
     },
     xdg::{
         shell::client::{
@@ -186,6 +190,42 @@ struct SurfaceAttach {
     y: i32,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct LastBuffer {
+    entity: Entity,
+    x: i32,
+    y: i32,
+}
+
+struct SyncobjPoint {
+    timeline: c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
+    point_hi: u32,
+    point_lo: u32,
+}
+
+#[derive(Default)]
+struct SyncobjSurface {
+    surface: Option<c_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1>,
+    pending_acquire: Option<SyncobjPoint>,
+    pending_release: Option<SyncobjPoint>,
+}
+
+impl SyncobjSurface {
+    fn ensure_surface(
+        &mut self,
+        manager: Option<&c_sync::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1>,
+        wl_surface: &client::wl_surface::WlSurface,
+        qh: &QueueHandle<MyWorld>,
+    ) -> Option<&c_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1> {
+        if self.surface.is_none()
+            && let Some(manager) = manager
+        {
+            self.surface = Some(manager.get_surface(wl_surface, qh, ()));
+        }
+        self.surface.as_ref()
+    }
+}
+
 #[derive(PartialEq, Eq, Debug)]
 struct SurfaceSerial([u32; 2]);
 
@@ -249,6 +289,7 @@ struct PopupData {
     popup: XdgPopup,
     positioner: XdgPositioner,
     xdg: XdgSurfaceData,
+    parent: x::Window,
 }
 
 trait Event {
@@ -484,6 +525,7 @@ pub struct InnerServerState<S: X11Selection> {
     viewporter: WpViewporter,
     fractional_scale: Option<WpFractionalScaleManagerV1>,
     decoration_manager: Option<ZxdgDecorationManagerV1>,
+    syncobj_manager: Option<c_sync::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1>,
     selection_states: selection::SelectionStates<S>,
     last_kb_serial: Option<(client::wl_seat::WlSeat, u32)>,
     activation_state: Option<ActivationState>,
@@ -554,6 +596,14 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
 
+        let syncobj_manager = global_list
+            .bind::<c_sync::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1, _, _>(
+                &qh,
+                1..=1,
+                (),
+            )
+            .ok();
+
         let selection_states = selection::SelectionStates::new(&global_list, &qh);
 
         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
@@ -602,6 +652,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             new_scale: None,
             current_scale: 1.0,
             decoration_manager,
+            syncobj_manager,
             world,
         };
         Self {
@@ -1166,10 +1217,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     }
 
     pub fn unmap_window(&mut self, window: x::Window) {
-        let entity = self.windows.get(&window).copied();
+        let Some(entity) = self.windows.get(&window).copied() else {
+            return;
+        };
 
         {
-            let Some(data) = entity.and_then(|id| self.world.entity(id).ok()) else {
+            let Ok(data) = self.world.entity(entity) else {
                 return;
             };
 
@@ -1188,9 +1241,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             win.mapped = false;
         }
 
-        if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity.unwrap()) {
+        let orphaned = self.teardown_child_popups(window);
+
+        if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity) {
             role.destroy();
         }
+
+        self.promote_orphaned_popups(orphaned);
     }
 
     /// Returns the window to restore focus to when the active window is unmapped.
@@ -1352,6 +1409,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     }
 
     pub fn destroy_window(&mut self, window: x::Window) {
+        self.unmap_window(window);
         if let Some(id) = self.windows.remove(&window) {
             self.world.remove::<(x::Window, WindowData)>(id).unwrap();
             if self.world.entity(id).unwrap().is_empty() {
@@ -1420,7 +1478,19 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
             let window_data = data.get::<&WindowData>().unwrap();
             if window_data.attrs.role.is_popup() {
-                popup_for = self.last_hovered.or(self.last_focused_toplevel);
+                let is_valid_parent = |parent: &x::Window| {
+                    *parent != window
+                        && self
+                            .windows
+                            .get(parent)
+                            .copied()
+                            .and_then(|id| self.world.get::<&SurfaceRole>(id).ok())
+                            .is_some_and(|role| role.xdg().is_some())
+                };
+                popup_for = self
+                    .last_hovered
+                    .filter(is_valid_parent)
+                    .or_else(|| self.last_focused_toplevel.filter(is_valid_parent));
                 if popup_for.is_none() {
                     warn!(
                         "window for {:?} marked popup but no parent; making toplevel",
@@ -1673,7 +1743,193 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 configured: false,
                 pending: None,
             },
+            parent,
         }
+    }
+
+    fn collect_descendant_popups(&self, root: x::Window) -> Vec<(x::Window, Entity)> {
+        let mut parents = HashSet::from([root]);
+        let mut descendants = Vec::new();
+        let mut seen = HashSet::new();
+
+        loop {
+            let mut next = Vec::new();
+            for (entity, (&win, role)) in self.world.query::<(&x::Window, &SurfaceRole)>().iter() {
+                if let SurfaceRole::Popup(Some(popup)) = role
+                    && parents.contains(&popup.parent)
+                    && seen.insert(win)
+                {
+                    next.push((win, entity));
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            for &(win, _) in &next {
+                parents.insert(win);
+            }
+            descendants.extend(next);
+        }
+
+        descendants
+    }
+
+    fn recreate_client_surface(&mut self, entity: Entity) {
+        if let Ok(f) = self.world.remove_one::<WpFractionalScaleV1>(entity) {
+            f.destroy();
+        }
+        let _ = self.world.remove_one::<OnOutput>(entity);
+
+        let new_client = self.compositor.create_surface(&self.qh, entity);
+        let new_viewport = self.viewporter.get_viewport(&new_client, &self.qh, ());
+
+        if let Ok(mut syncobj) = self.world.get::<&mut SyncobjSurface>(entity)
+            && let Some(old_syncobj) = syncobj.surface.take()
+        {
+            old_syncobj.destroy();
+        }
+
+        {
+            let (client, viewport, scale) = self
+                .world
+                .query_one_mut::<(
+                    &mut client::wl_surface::WlSurface,
+                    &mut WpViewport,
+                    &mut SurfaceScaleFactor,
+                )>(entity)
+                .unwrap();
+            let old_viewport = std::mem::replace(viewport, new_viewport);
+            let old_client = std::mem::replace(client, new_client.clone());
+            *scale = SurfaceScaleFactor(self.current_scale);
+            old_viewport.destroy();
+            old_client.destroy();
+        }
+
+        if let Some(f) = self
+            .fractional_scale
+            .as_ref()
+            .map(|f| f.get_fractional_scale(&new_client, &self.qh, entity))
+        {
+            self.world.insert_one(entity, f).unwrap();
+        }
+
+        let has_pending_attach = self.world.entity(entity).unwrap().has::<SurfaceAttach>();
+        if !has_pending_attach
+            && let Ok(last) = self.world.get::<&LastBuffer>(entity).map(|b| *b)
+            && let Ok(buf) = self
+                .world
+                .get::<&client::wl_buffer::WlBuffer>(last.entity)
+                .map(|b| (*b).clone())
+            && buf.is_alive()
+        {
+            self.world
+                .insert_one(
+                    entity,
+                    SurfaceAttach {
+                        buffer: Some(buf),
+                        x: last.x,
+                        y: last.y,
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    fn teardown_child_popups(&mut self, parent: x::Window) -> Vec<(x::Window, Entity)> {
+        let descendants = self.collect_descendant_popups(parent);
+        for &(child_win, child_entity) in descendants.iter().rev() {
+            debug!(
+                "tearing down child popup {child_win:?} because parent {parent:?} is being unmapped"
+            );
+            if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(child_entity) {
+                role.destroy();
+            }
+            let still_mapped = self
+                .world
+                .entity(child_entity)
+                .ok()
+                .is_some_and(|e| {
+                    e.has::<client::wl_surface::WlSurface>()
+                        && e.get::<&WindowData>().is_some_and(|w| w.mapped)
+                });
+            if still_mapped {
+                self.recreate_client_surface(child_entity);
+            }
+        }
+        descendants
+    }
+
+    fn promote_orphaned_popups(&mut self, descendants: Vec<(x::Window, Entity)>) {
+        for (child_win, child_entity) in descendants {
+            let can_promote = self
+                .world
+                .entity(child_entity)
+                .ok()
+                .is_some_and(|e| {
+                    e.has::<client::wl_surface::WlSurface>()
+                        && e.get::<&WindowData>().is_some_and(|w| w.mapped)
+                });
+            if can_promote && self.create_role_window(child_win, child_entity) {
+                self.activate_window(child_win);
+            }
+        }
+    }
+
+    pub(super) fn destroy_surface(&mut self, entity: Entity) {
+        let window = self.world.get::<&x::Window>(entity).ok().map(|w| *w);
+        let had_role = self.world.entity(entity).unwrap().has::<SurfaceRole>();
+        let orphaned = if had_role {
+            if let Some(win) = window {
+                if self.last_focused_toplevel == Some(win) {
+                    self.last_focused_toplevel.take();
+                }
+                if self.last_hovered == Some(win) {
+                    self.last_hovered.take();
+                }
+                self.teardown_child_popups(win)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity) {
+            role.destroy();
+        }
+
+        if let Ok(f) = self.world.remove_one::<WpFractionalScaleV1>(entity) {
+            f.destroy();
+        }
+
+        if let Ok(mut syncobj) = self.world.remove_one::<SyncobjSurface>(entity)
+            && let Some(surface) = syncobj.surface.take()
+        {
+            surface.destroy();
+        }
+
+        let surface_id = self
+            .world
+            .get::<&WlSurface>(entity)
+            .unwrap()
+            .id()
+            .protocol_id();
+        debug!("deleting (surface {surface_id:?})");
+
+        if let Ok(bundle) = self.world.remove::<event::SurfaceBundle>(entity) {
+            bundle.viewport.destroy();
+            bundle.client.destroy();
+        }
+
+        let _ = self.world.remove_one::<OnOutput>(entity);
+        let _ = self.world.remove_one::<LastBuffer>(entity);
+        let _ = self.world.remove_one::<SurfaceAttach>(entity);
+
+        if window.is_none() {
+            let _ = self.world.despawn(entity);
+        }
+
+        self.promote_orphaned_popups(orphaned);
     }
 }
 

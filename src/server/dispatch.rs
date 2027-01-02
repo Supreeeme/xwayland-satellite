@@ -6,7 +6,6 @@ use std::sync::{Arc, OnceLock};
 use wayland_client::globals::Global;
 use wayland_protocols::{
     wp::{
-        fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
         linux_dmabuf::zv1::{client as c_dmabuf, server as s_dmabuf},
         linux_drm_syncobj::v1::{client as c_sync, server as s_sync},
         pointer_constraints::zv1::{
@@ -30,7 +29,6 @@ use wayland_protocols::{
             server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as RelativePointerServer,
         },
         tablet::zv2::{client as c_tablet, server as s_tablet},
-        viewporter::client::wp_viewport::WpViewport,
     },
     xdg::xdg_output::zv1::{
         client::zxdg_output_manager_v1::ZxdgOutputManagerV1 as OutputManClient,
@@ -90,8 +88,13 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
         _: &DisplayHandle,
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
+        if matches!(request, Request::<WlSurface>::Destroy) {
+            state.destroy_surface(*entity);
+            return;
+        }
+
         let data = state.world.entity(*entity).unwrap();
-        let mut role = data.get::<&mut SurfaceRole>();
+        let role = data.get::<&SurfaceRole>();
         let xdg = role.as_ref().and_then(|role| role.xdg());
         let configured = xdg.is_none_or(|xdg| xdg.configured);
         let client = data.get::<&client::wl_surface::WlSurface>().unwrap();
@@ -102,12 +105,21 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
             Request::<WlSurface>::Attach { buffer, x, y } => {
                 if buffer.is_none() {
                     trace!("xwayland attached null buffer to {client:?}");
+                    cmd.remove_one::<LastBuffer>(*entity);
                 }
                 let buffer = buffer.as_ref().map(|b| {
-                    let entity: Entity = b.data().copied().unwrap();
+                    let buf_entity: Entity = b.data().copied().unwrap();
+                    cmd.insert_one(
+                        *entity,
+                        LastBuffer {
+                            entity: buf_entity,
+                            x,
+                            y,
+                        },
+                    );
                     state
                         .world
-                        .get::<&client::wl_buffer::WlBuffer>(entity)
+                        .get::<&client::wl_buffer::WlBuffer>(buf_entity)
                         .unwrap()
                 });
 
@@ -141,31 +153,7 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                     client.commit();
                 }
             }
-            Request::<WlSurface>::Destroy => {
-                if !data.has::<x::Window>() {
-                    cmd.despawn(*entity);
-                }
-
-                if let Some(role) = role.as_mut() {
-                    role.destroy();
-                }
-                client.destroy();
-
-                debug!(
-                    "deleting (surface {:?})",
-                    data.get::<&WlSurface>().unwrap().id().protocol_id()
-                );
-
-                let mut query = data.query::<(&WpViewport, Option<&WpFractionalScaleV1>)>();
-                let (viewport, fractional) = query.get().unwrap();
-                viewport.destroy();
-
-                cmd.remove::<event::SurfaceBundle>(*entity);
-                if let Some(f) = fractional {
-                    f.destroy();
-                    cmd.remove_one::<WpFractionalScaleV1>(*entity);
-                }
-            }
+            Request::<WlSurface>::Destroy => unreachable!(),
             Request::<WlSurface>::SetBufferScale { scale } => {
                 client.set_buffer_scale(scale);
             }
@@ -1253,12 +1241,26 @@ impl<S: X11Selection>
         use s_sync::wp_linux_drm_syncobj_manager_v1::Request;
         match request {
             Request::GetSurface { id, surface } => {
-                let c_surface = state
+                let entity: Entity = surface.data().copied().unwrap();
+                let syncobj = {
+                    let c_surface = state
+                        .world
+                        .get::<&client::wl_surface::WlSurface>(entity)
+                        .unwrap();
+                    client.get_surface(&c_surface, &state.qh, ())
+                };
+                state
                     .world
-                    .get::<&client::wl_surface::WlSurface>(surface.data().copied().unwrap())
+                    .insert_one(
+                        entity,
+                        SyncobjSurface {
+                            surface: Some(syncobj),
+                            pending_acquire: None,
+                            pending_release: None,
+                        },
+                    )
                     .unwrap();
-                let client = client.get_surface(&c_surface, &state.qh, ());
-                data_init.init(id, client);
+                data_init.init(id, entity);
             }
             Request::ImportTimeline { id, fd } => {
                 let timeline = client.import_timeline(fd.as_fd(), &state.qh, ());
@@ -1273,17 +1275,15 @@ impl<S: X11Selection>
 }
 
 impl<S: X11Selection>
-    Dispatch<
-        s_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
-        c_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
-    > for InnerServerState<S>
+    Dispatch<s_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1, Entity>
+    for InnerServerState<S>
 {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &s_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
         request: <s_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1 as Resource>::Request,
-        client: &c_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+        entity: &Entity,
         _: &DisplayHandle,
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
@@ -1294,18 +1294,76 @@ impl<S: X11Selection>
                 point_hi,
                 point_lo,
             } => {
+                let Ok(data) = state.world.entity(*entity) else {
+                    return;
+                };
+                let Some(mut syncobj) = data.get::<&mut SyncobjSurface>() else {
+                    return;
+                };
+                let configured = data
+                    .get::<&SurfaceRole>()
+                    .and_then(|role| role.xdg().map(|xdg| xdg.configured))
+                    .unwrap_or(true);
                 let c_timeline: &c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 = timeline.data().unwrap();
-                client.set_acquire_point(c_timeline, point_hi, point_lo);
+                if configured {
+                    if let Some(c_surface) = data.get::<&client::wl_surface::WlSurface>()
+                        && let Some(surface) = syncobj.ensure_surface(
+                            state.syncobj_manager.as_ref(),
+                            &c_surface,
+                            &state.qh,
+                        )
+                    {
+                        surface.set_acquire_point(c_timeline, point_hi, point_lo);
+                    }
+                } else {
+                    syncobj.pending_acquire = Some(SyncobjPoint {
+                        timeline: c_timeline.clone(),
+                        point_hi,
+                        point_lo,
+                    });
+                }
             }
             Request::SetReleasePoint {
                 timeline,
                 point_hi,
                 point_lo,
             } => {
+                let Ok(data) = state.world.entity(*entity) else {
+                    return;
+                };
+                let Some(mut syncobj) = data.get::<&mut SyncobjSurface>() else {
+                    return;
+                };
+                let configured = data
+                    .get::<&SurfaceRole>()
+                    .and_then(|role| role.xdg().map(|xdg| xdg.configured))
+                    .unwrap_or(true);
                 let c_timeline: &c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 = timeline.data().unwrap();
-                client.set_release_point(c_timeline, point_hi, point_lo);
+                if configured {
+                    if let Some(c_surface) = data.get::<&client::wl_surface::WlSurface>()
+                        && let Some(surface) = syncobj.ensure_surface(
+                            state.syncobj_manager.as_ref(),
+                            &c_surface,
+                            &state.qh,
+                        )
+                    {
+                        surface.set_release_point(c_timeline, point_hi, point_lo);
+                    }
+                } else {
+                    syncobj.pending_release = Some(SyncobjPoint {
+                        timeline: c_timeline.clone(),
+                        point_hi,
+                        point_lo,
+                    });
+                }
             }
-            Request::Destroy => client.destroy(),
+            Request::Destroy => {
+                if let Ok(mut syncobj) = state.world.remove_one::<SyncobjSurface>(*entity)
+                    && let Some(surface) = syncobj.surface.take()
+                {
+                    surface.destroy();
+                }
+            }
             other => warn!("unhandled drm syncobj surface request: {other:?}"),
         }
     }

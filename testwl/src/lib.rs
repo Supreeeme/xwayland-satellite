@@ -5,7 +5,10 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
+use wayland_protocols::wp::linux_drm_syncobj::v1::server::{
+    wp_linux_drm_syncobj_manager_v1::{self, WpLinuxDrmSyncobjManagerV1},
+    wp_linux_drm_syncobj_surface_v1::{self, WpLinuxDrmSyncobjSurfaceV1},
+};
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
@@ -481,7 +484,7 @@ impl Server {
         dh.create_global::<State, ZwpPointerConstraintsV1, _>(1, ());
         global_noop!(ZwpLinuxDmabufV1);
         global_noop!(ZwpRelativePointerManagerV1);
-        global_noop!(WpLinuxDrmSyncobjManagerV1);
+        dh.create_global::<State, WpLinuxDrmSyncobjManagerV1, _>(1, ());
 
         struct HandlerData;
         impl ObjectData<State> for HandlerData {
@@ -2476,6 +2479,47 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
                 });
             }
             _ => todo!("{request:?}"),
+        }
+    }
+}
+
+simple_global_dispatch!(WpLinuxDrmSyncobjManagerV1);
+
+impl Dispatch<WpLinuxDrmSyncobjManagerV1, ()> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WpLinuxDrmSyncobjManagerV1,
+        request: wp_linux_drm_syncobj_manager_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_linux_drm_syncobj_manager_v1::Request::GetSurface { id, .. } => {
+                data_init.init(id, ());
+            }
+            wp_linux_drm_syncobj_manager_v1::Request::Destroy => {}
+            other => todo!("unhandled syncobj manager request: {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WpLinuxDrmSyncobjSurfaceV1,
+        request: wp_linux_drm_syncobj_surface_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_linux_drm_syncobj_surface_v1::Request::SetAcquirePoint { .. }
+            | wp_linux_drm_syncobj_surface_v1::Request::SetReleasePoint { .. }
+            | wp_linux_drm_syncobj_surface_v1::Request::Destroy => {}
+            other => todo!("unhandled syncobj surface request: {other:?}"),
         }
     }
 }

@@ -273,12 +273,15 @@ macro_rules! push_events {
         impl Dispatch<$type, Entity> for MyWorld {
             fn event(
                 state: &mut Self,
-                _: &$type,
+                proxy: &$type,
                 event: <$type as Proxy>::Event,
                 key: &Entity,
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
+                if !proxy.is_alive() {
+                    return;
+                }
                 state.events.push((*key, event.into()));
             }
         }
