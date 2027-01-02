@@ -31,7 +31,6 @@ use wayland_client::{
     protocol as client,
 };
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{self};
 use wayland_protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use wayland_protocols::{
     wp::{
@@ -118,6 +117,14 @@ struct WindowAttributes {
 impl WindowAttributes {
     fn require_wm_focus(&self) -> bool {
         !self.override_redirect && (self.has_take_focus || self.accepts_input)
+    }
+
+    fn effective_decorations(&self) -> Decorations {
+        match self.decorations {
+            Some(decorations) => decorations,
+            None if self.role == WindowRole::Splash => Decorations::empty(),
+            None => Decorations::All,
+        }
     }
 }
 
@@ -1510,15 +1517,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             toplevel.set_fullscreen(None);
         }
 
+        let decorations = window.attrs.effective_decorations();
         let wl_decoration = self.decoration_manager.as_ref().map(|decoration_manager| {
             let decoration =
                 decoration_manager.get_toplevel_decoration(&toplevel, &self.qh, entity);
-            decoration.set_mode(
-                window
-                    .attrs
-                    .decorations
-                    .map_or(zxdg_toplevel_decoration_v1::Mode::ServerSide, From::from),
-            );
+            decoration.set_mode(decorations.into());
             decoration
         });
 
@@ -1529,8 +1532,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             .world
             .get::<&client::wl_surface::WlSurface>(entity)
             .unwrap();
-        let needs_satellite_decorations =
-            wl_decoration.is_none() && window.attrs.decorations.is_none_or(|d| d.is_serverside());
+        let needs_satellite_decorations = wl_decoration.is_none() && decorations.is_serverside();
         let (sat_decoration, buf) = needs_satellite_decorations
             .then(|| {
                 DecorationsDataSatellite::try_new(
